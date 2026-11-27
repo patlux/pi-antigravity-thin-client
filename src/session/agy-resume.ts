@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type BridgeConfig, resolveAgyConversationsDir } from "../config.ts";
 import type { SqliteDbCheckpoint } from "./checkpoint-sync.ts";
+import { openSqliteReadOnly } from "./sqlite-read-only.ts";
 
 /**
  * agy's `steps.step_type` for a prompt sent by a client (`USER_INPUT`). A turn agy
@@ -63,8 +64,7 @@ async function countUserInputStepsSince(
 	}
 	let db: import("node:sqlite").DatabaseSync | undefined;
 	try {
-		db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-		db.exec("PRAGMA busy_timeout = 1500");
+		db = openSqliteReadOnly(sqlite, dbPath, 1_500);
 		const row = db
 			.prepare("SELECT COUNT(*) AS prompts FROM steps WHERE idx >= ? AND step_type = ?")
 			.get(fromStep, USER_INPUT_STEP_TYPE);

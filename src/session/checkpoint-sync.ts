@@ -9,6 +9,7 @@ import {
 	resolveAgyConversationsDir,
 } from "../config.ts";
 import { computeTranscriptDigest, type PreloadedSqliteTurn } from "./reconcile.ts";
+import { openSqliteReadOnly } from "./sqlite-read-only.ts";
 
 export const AGY_SESSION_ANCHOR_CUSTOM_TYPE = "antigravity-acp-state";
 
@@ -177,9 +178,10 @@ function openSqliteWithTimeout(
 	readOnly: boolean,
 	busyTimeoutMs = 1_500,
 ): import("node:sqlite").DatabaseSync {
-	const db = readOnly
-		? new sqlite.DatabaseSync(dbPath, { readOnly: true })
-		: new sqlite.DatabaseSync(dbPath);
+	if (readOnly) {
+		return openSqliteReadOnly(sqlite, dbPath, busyTimeoutMs);
+	}
+	const db = new sqlite.DatabaseSync(dbPath);
 	try {
 		db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(busyTimeoutMs))}`);
 	} catch {

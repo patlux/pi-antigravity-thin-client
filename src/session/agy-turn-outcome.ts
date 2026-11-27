@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai";
 import type { AcpPromptStopReason } from "../acp/protocol.ts";
 import { type BridgeConfig, resolveAgyConversationsDir } from "../config.ts";
+import { openSqliteReadOnly } from "./sqlite-read-only.ts";
 
 /**
  * Error prefix for an exhausted Antigravity quota. "quota exceeded" matches Pi's
@@ -111,8 +112,7 @@ function openConversationDbReadOnly(
 
 	let db: DatabaseSync | undefined;
 	try {
-		db = new DatabaseSync(dbPath, { readOnly: true });
-		db.exec("PRAGMA busy_timeout = 100");
+		db = openSqliteReadOnly({ DatabaseSync }, dbPath, 100);
 		const hasSteps =
 			db
 				.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'")

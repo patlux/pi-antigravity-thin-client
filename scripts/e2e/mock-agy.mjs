@@ -25,9 +25,39 @@ const historyPath = (id) => path.join(convDir, `${id}.history.json`);
 const readHistory = (id) => (fs.existsSync(historyPath(id)) ? JSON.parse(fs.readFileSync(historyPath(id), "utf8")) : { cwd: "", items: [] });
 const writeHistory = (id, h) => fs.writeFileSync(historyPath(id), JSON.stringify(h));
 
+const openDbs = new Map();
+
+function getConversationDb(id) {
+	let db = openDbs.get(id);
+	if (!db) {
+		db = new DatabaseSync(dbPath(id));
+		db.exec("PRAGMA busy_timeout = 1500");
+		openDbs.set(id, db);
+	}
+	return db;
+}
+
+function closeConversationDb(id) {
+	const db = openDbs.get(id);
+	if (!db) return;
+	openDbs.delete(id);
+	try {
+		db.close();
+	} catch {
+		// Ignore close errors during shutdown.
+	}
+}
+
+function closeAllConversationDbs() {
+	for (const id of Array.from(openDbs.keys())) {
+		closeConversationDb(id);
+	}
+}
+
 function createConversation(id) {
-	const db = new DatabaseSync(dbPath(id));
+	const db = getConversationDb(id);
 	db.exec(`
+		PRAGMA journal_mode = WAL;
 		CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
 		CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, has_subtrajectory numeric NOT NULL DEFAULT false, metadata blob, error_details blob, permissions blob, task_details blob, render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0);
 		CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);
@@ -37,15 +67,13 @@ function createConversation(id) {
 	`);
 	db.prepare("INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)").run(id, id);
 	db.prepare("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)").run(Buffer.from(`mock-meta:default-agy-agent:${id}`));
-	db.close();
 }
 
 function appendSteps(id, types) {
-	const db = new DatabaseSync(dbPath(id));
+	const db = getConversationDb(id);
 	const next = db.prepare("SELECT COALESCE(MAX(idx) + 1, 0) AS idx FROM steps").get().idx;
 	types.forEach((type, i) => db.prepare("INSERT INTO steps (idx, step_type, status) VALUES (?, ?, 3)").run(next + i, type));
 	const prompts = db.prepare("SELECT COUNT(*) AS n FROM steps WHERE step_type = 14").get().n;
-	db.close();
 	return prompts;
 }
 
@@ -60,7 +88,10 @@ const update = (sessionId, u) => send({ jsonrpc: "2.0", method: "session/update"
 const runningPrompts = new Map();
 
 const rl = readline.createInterface({ input: process.stdin });
-rl.on("close", () => process.exit(0));
+rl.on("close", () => {
+	closeAllConversationDbs();
+	process.exit(0);
+});
 rl.on("line", (line) => {
 	if (!line.trim()) return;
 	const msg = JSON.parse(line);
@@ -137,6 +168,10 @@ rl.on("line", (line) => {
 			}
 			return;
 		}
+		case "session/close":
+			log({ method: msg.method, sessionId: p.sessionId });
+			if (p.sessionId) closeConversationDb(p.sessionId);
+			return reply({});
 		default:
 			log({ method: msg.method, sessionId: p.sessionId });
 			if (msg.id !== undefined) reply({});

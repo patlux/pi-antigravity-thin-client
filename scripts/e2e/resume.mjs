@@ -163,8 +163,11 @@ async function main() {
 	check("1 sends only the typed prompt", () => assert.deepEqual(promptsSent(mark), typedPrompt("first question alpha")));
 	await quit(target);
 	const [originalFile] = sessionFiles();
-	check("1 stores the anchor in the Pi session", () =>
-		assert.match(fs.readFileSync(originalFile, "utf8"), /antigravity-acp-state/));
+	check("1 stores the anchor in the Pi session", () => {
+		const raw = fs.readFileSync(originalFile, "utf8");
+		assert.match(raw, /antigravity-acp-state/);
+		assert.match(raw, /"dbCheckpoint":\{"steps":/);
+	});
 
 	// 2. Pi is closed; Antigravity goes on by itself: a background step ends, its
 	//    message wakes agy (SYSTEM_MESSAGE, 101) and agy answers (PLANNER_RESPONSE, 15).
@@ -176,6 +179,11 @@ async function main() {
 	} finally {
 		db.close();
 	}
+	assert.ok(
+		!fs.existsSync(`${conversationDb(conversationId)}-wal`) &&
+			!fs.existsSync(`${conversationDb(conversationId)}-shm`),
+		"cleanly closed WAL conversation leaves no -wal/-shm sidecars",
+	);
 
 	// 3. `pi --continue`: nothing goes out until the user types; then the same conversation.
 	target = await startPi(["--continue"]);
