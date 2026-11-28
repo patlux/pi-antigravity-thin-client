@@ -525,6 +525,32 @@ rl.on("line", async (line) => {
       return;
     }
 
+    if (text === "SQLITE_STEP17_INVALID_MEDIA") {
+      writeErrorStep(
+        sessionId,
+        10,
+        'INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is empty, corrupted, or malformed.\\n' +
+          JSON.stringify({
+            error: {
+              code: 400,
+              status: "INVALID_ARGUMENT",
+              message:
+                "Unable to process input: the file or media data is empty, corrupted, or malformed.",
+              details: [
+                {
+                  "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                  domain: "cloudcode-pa.googleapis.com",
+                  metadata: { error_number: "2011" },
+                  reason: "INVALID_MEDIA",
+                },
+              ],
+            },
+          }),
+      );
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
     if (text === "STOP_REASON_REFUSAL") {
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "refusal" } });
       return;
@@ -646,6 +672,59 @@ describe("SQLite turn outcome classifier and watermark inspection", () => {
 		assert.ok(sigCode);
 		assert.equal(sigCode.kind, "invalid_thinking_signature");
 		assert.equal(sigCode.httpStatus, 400);
+
+		const invalidMediaJson = JSON.stringify({
+			error: {
+				code: 400,
+				status: "INVALID_ARGUMENT",
+				message:
+					"Unable to process input: the file or media data is empty, corrupted, or malformed.",
+				details: [
+					{
+						"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+						domain: "cloudcode-pa.googleapis.com",
+						metadata: { error_number: "2011" },
+						reason: "INVALID_MEDIA",
+					},
+				],
+			},
+		});
+		const mediaOutcome = classifyAntigravityTurnOutcome(
+			"end_turn",
+			`INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is empty, corrupted, or malformed.\n${invalidMediaJson}`,
+			fixedNowMs,
+		);
+		assert.ok(mediaOutcome);
+		assert.equal(mediaOutcome.kind, "invalid_media");
+		assert.equal(mediaOutcome.httpStatus, 400);
+		assert.match(mediaOutcome.message, /\/new/);
+		assert.equal(isRetryableAssistantError(makeFailedAssistant(mediaOutcome.message)), false);
+
+		const mediaTruncated = classifyAntigravityTurnOutcome(
+			"end_turn",
+			"INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is empty, corrupted, or malformed.",
+			fixedNowMs,
+		);
+		assert.ok(mediaTruncated);
+		assert.equal(mediaTruncated.kind, "invalid_media");
+		assert.equal(mediaTruncated.httpStatus, 400);
+		assert.match(mediaTruncated.message, /\/new/);
+
+		const mediaCode = classifyAntigravityTurnOutcome("end_turn", "reason:INVALID_MEDIA", fixedNowMs);
+		assert.ok(mediaCode);
+		assert.equal(mediaCode.kind, "invalid_media");
+		assert.equal(mediaCode.httpStatus, 400);
+
+		const generic400 = classifyAntigravityTurnOutcome(
+			"end_turn",
+			'INVALID_ARGUMENT (code 400): Request contains an invalid argument.\n{"error":{"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}',
+			fixedNowMs,
+		);
+		assert.ok(generic400);
+		assert.equal(generic400.kind, "api_error");
+		assert.equal(generic400.httpStatus, 400);
+		assert.equal(generic400.message, "Request contains an invalid argument.");
+		assert.equal(isRetryableAssistantError(makeFailedAssistant(generic400.message)), false);
 
 		const validationPayload = JSON.stringify({
 			error: {
@@ -881,6 +960,18 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 			assert.equal(r3.stopReason, "error");
 			assert.match(r3.errorMessage ?? "", /\/new/);
 			assert.equal(isRetryableAssistantError(r3), false);
+
+			const u4: UserMessage = { role: "user", content: "SQLITE_STEP17_INVALID_MEDIA", timestamp: 4 };
+			typedByHuman(coord.humanPromptGate, u4);
+			const r4 = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u4], tools }), {
+					sessionId: "pi-outcome-4",
+				})
+				.result();
+			assert.equal(r4.stopReason, "error");
+			assert.match(r4.errorMessage ?? "", /\/new/);
+			assert.match(r4.errorMessage ?? "", /media/i);
+			assert.equal(isRetryableAssistantError(r4), false);
 		} finally {
 			await coord.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });

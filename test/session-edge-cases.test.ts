@@ -185,6 +185,21 @@ function seedDb(sessionId) {
 	db.close();
 }
 
+function appendSteps(sessionId, entries) {
+	const convDir = path.join(rootDir, ".gemini", "antigravity-cli", "conversations");
+	const db = new DatabaseSync(path.join(convDir, sessionId + ".db"));
+	try {
+		const row = db.prepare("SELECT COALESCE(MAX(idx) + 1, 0) AS nextIdx FROM steps").get();
+		let nextIdx = typeof row?.nextIdx === "number" ? row.nextIdx : 0;
+		const stmt = db.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)");
+		for (const item of entries) {
+			stmt.run(nextIdx++, item.type, item.status ?? 3, item.payload ? Buffer.from(item.payload, "utf8") : null);
+		}
+	} finally {
+		db.close();
+	}
+}
+
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
 	if (!line.trim()) return;
@@ -425,6 +440,93 @@ rl.on("line", (line) => {
 				params: {
 					sessionId,
 					update: { sessionUpdate: "tool_call_update", toolCallId: "stall-call-1", status: "completed", rawOutput: "stall output" },
+				},
+			});
+			stalledPrompts.set(sessionId, msg.id);
+			return;
+		}
+
+		if (text.startsWith("SQLITE_NORMAL_TURN")) {
+			appendSteps(sessionId, [{ type: 14, status: 3 }, { type: 15, status: 3 }]);
+			send({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok:" + text } } },
+			});
+			send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+			return;
+		}
+
+		if (text.startsWith("SQLITE_ERROR_AFTER_TOOL")) {
+			appendSteps(sessionId, [
+				{ type: 14, status: 3 },
+				{ type: 132, status: 3 },
+				{ type: 132, status: 1 },
+				{ type: 17, status: 3, payload: "INVALID_ARGUMENT (code 400): Request contains an invalid argument." },
+			]);
+			send({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: {
+					sessionId,
+					update: {
+						sessionUpdate: "tool_call",
+						toolCallId: "err-call-1",
+						title: "echo before error",
+						kind: "execute",
+						status: "pending",
+						rawInput: { CommandLine: "echo before error" },
+					},
+				},
+			});
+			send({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: {
+					sessionId,
+					update: { sessionUpdate: "tool_call_update", toolCallId: "err-call-1", status: "completed", rawOutput: "tool ok" },
+				},
+			});
+			setTimeout(() => {
+				send({
+					jsonrpc: "2.0",
+					method: "session/update",
+					params: {
+						sessionId,
+						update: {
+							sessionUpdate: "agent_message_chunk",
+							content: { type: "text", text: "\\n⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.\\n" },
+						},
+					},
+				});
+				send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+			}, 30);
+			return;
+		}
+
+		if (text.startsWith("SQLITE_STALL_AFTER_TOOL")) {
+			appendSteps(sessionId, [{ type: 14, status: 3 }, { type: 132, status: 3 }]);
+			send({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: {
+					sessionId,
+					update: {
+						sessionUpdate: "tool_call",
+						toolCallId: "sqlite-stall-call-1",
+						title: "echo sqlite stall",
+						kind: "execute",
+						status: "pending",
+						rawInput: { CommandLine: "echo sqlite stall" },
+					},
+				},
+			});
+			send({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: {
+					sessionId,
+					update: { sessionUpdate: "tool_call_update", toolCallId: "sqlite-stall-call-1", status: "completed", rawOutput: "sqlite stall output" },
 				},
 			});
 			stalledPrompts.set(sessionId, msg.id);
@@ -1359,6 +1461,231 @@ describe("session coordination and resume edge cases", () => {
 			assert.deepEqual(promptOfPayload(sent[0]), [{ type: "text", text: "follow-up after stop" }]);
 		} finally {
 			await coordinator.dispose();
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("Task 7: anchors settled error and aborted agy-tools turns that ran mirror tools so idle release and restart resume cleanly", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-edge-t7-failed-anchor-"));
+		const mock = writeEdgeCaseMockAgy(root);
+		const config: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			agyBin: mock.bin,
+			geminiDir: path.join(root, ".gemini"),
+		};
+		const entries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
+		const piSessionId = "edge-t7-failed-anchor";
+		const startCoordinator = () => {
+			const pi = createStubPi({
+				onAppendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
+			});
+			const broker = new AgyTurnMirrorBroker();
+			const coordinator = new TurnCoordinator(pi, new AcpProcessManager(), broker, config);
+			coordinator.setActiveContext(
+				interactiveContext(root, { sessionManager: { getSessionId: () => piSessionId, getBranch: () => entries } }),
+			);
+			const mirrorTools = createAgyMirrorToolDefinitions(broker);
+			const tools = mirrorTools.map((t) => ({
+				name: t.name,
+				description: t.description,
+				parameters: t.parameters,
+			}));
+			return { coordinator, mirrorTools, tools };
+		};
+
+		try {
+			const proc1 = startCoordinator();
+			let u1: UserMessage;
+			let a1: AssistantMessage;
+			let u2: UserMessage;
+			let errStep1: AssistantMessage;
+			let errTr1: ToolResultMessage;
+			let a2Err: AssistantMessage;
+			let uRefused: UserMessage;
+			let aRefused: AssistantMessage;
+			try {
+				// Turn 1: normal turn with persisted anchor.
+				u1 = makeUser("SQLITE_NORMAL_TURN:one", 1);
+				typedByHuman(proc1.coordinator.humanPromptGate, u1);
+				a1 = await proc1.coordinator
+					.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1], tools: proc1.tools }), { sessionId: piSessionId })
+					.result();
+				assert.equal(a1.stopReason, "stop", a1.errorMessage);
+				await proc1.coordinator.persistTurnAnchor([u1, a1], piSessionId);
+				assert.equal(entries.length, 1);
+
+				// Turn 2: runs a mirror tool, then agy hits a step_type=17 400 error.
+				u2 = makeUser("SQLITE_ERROR_AFTER_TOOL", 2);
+				typedByHuman(proc1.coordinator.humanPromptGate, u2);
+				errStep1 = await proc1.coordinator
+					.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1, a1, u2], tools: proc1.tools }), { sessionId: piSessionId })
+					.result();
+				assert.equal(errStep1.stopReason, "toolUse", errStep1.errorMessage);
+				const call = errStep1.content.find((c): c is ToolCall => c.type === "toolCall");
+				assert.ok(call);
+				const mirror = proc1.mirrorTools.find((t) => t.name === call.name);
+				assert.ok(mirror);
+				const execResult = await mirror.execute(call.id, call.arguments, undefined, undefined, interactiveToolContext(root));
+				errTr1 = {
+					role: "toolResult",
+					toolCallId: call.id,
+					toolName: call.name,
+					content: execResult.content,
+					isError: false,
+					timestamp: 3,
+				};
+				a2Err = await proc1.coordinator
+					.streamSimple(
+						TEST_MODEL,
+						normalizeContext({ messages: [u1, a1, u2, errStep1, errTr1], tools: proc1.tools }),
+						{ sessionId: piSessionId },
+					)
+					.result();
+				assert.equal(a2Err.stopReason, "error");
+				assert.equal(a2Err.errorMessage, "Request contains an invalid argument.");
+
+				// Settled failed turn that reached agy writes a new anchor.
+				await proc1.coordinator.persistTurnAnchor([u1, a1, u2, errStep1, errTr1, a2Err], piSessionId);
+				assert.equal(entries.length, 2);
+
+				// A locally refused turn (never sent to agy) must NOT write a third anchor.
+				uRefused = makeUser("automated prompt", 4);
+				aRefused = await proc1.coordinator
+					.streamSimple(
+						TEST_MODEL,
+						normalizeContext({ messages: [u1, a1, u2, errStep1, errTr1, a2Err, uRefused], tools: proc1.tools }),
+						{ sessionId: piSessionId },
+					)
+					.result();
+				assert.equal(aRefused.stopReason, "error");
+				assert.match(aRefused.errorMessage ?? "", /refusing a message you did not type/);
+				await proc1.coordinator.persistTurnAnchor(
+					[u1, a1, u2, errStep1, errTr1, a2Err, uRefused, aRefused],
+					piSessionId,
+				);
+				assert.equal(entries.length, 2, "locally refused turn must not advance the anchor");
+
+				// Quiet idle release can stop the agy worker now that Turn 2 is anchored.
+				const stopped = await proc1.coordinator.releaseIdleAgyProcesses({
+					idleMs: 30 * 60_000,
+					nowMs: Date.now() + 60 * 60_000,
+					hasPendingWork: () => false,
+				});
+				assert.equal(stopped, 1);
+
+				// Next prompt reattaches with session/resume across the anchored error turn and the refused turn.
+				fs.rmSync(mock.callsLog, { force: true });
+				const u3 = makeUser("SQLITE_NORMAL_TURN:after-error-resume", 5);
+				typedByHuman(proc1.coordinator.humanPromptGate, u3);
+				const sent: unknown[] = [];
+				const a3 = await proc1.coordinator
+					.streamSimple(
+						TEST_MODEL,
+						normalizeContext({ messages: [u1, a1, u2, errStep1, errTr1, a2Err, uRefused, aRefused, u3], tools: proc1.tools }),
+						{ sessionId: piSessionId, onPayload: (payload) => { sent.push(payload); } },
+					)
+					.result();
+				assert.equal(a3.stopReason, "stop", a3.errorMessage);
+				assert.equal(a3.responseId, a1.responseId);
+				const methods = readMockCalls(mock.callsLog).map((c) => c.method);
+				assert.ok(methods.includes("session/resume"), methods.join(","));
+				assert.ok(!methods.includes("session/new"), methods.join(","));
+				assert.equal(sent.length, 1);
+				assert.deepEqual(promptOfPayload(sent[0]), [{ type: "text", text: "SQLITE_NORMAL_TURN:after-error-resume" }]);
+				await proc1.coordinator.persistTurnAnchor(
+					[u1, a1, u2, errStep1, errTr1, a2Err, uRefused, aRefused, u3, a3],
+					piSessionId,
+				);
+				assert.equal(entries.length, 3);
+
+				// Turn 4: runs a mirror tool, then user presses Esc (aborted) -> anchored after cancel settles.
+				const u4 = makeUser("SQLITE_STALL_AFTER_TOOL", 6);
+				typedByHuman(proc1.coordinator.humanPromptGate, u4);
+				const historyBefore4 = [u1, a1, u2, errStep1, errTr1, a2Err, uRefused, aRefused, u3, a3];
+				const abortStep1 = await proc1.coordinator
+					.streamSimple(TEST_MODEL, normalizeContext({ messages: [...historyBefore4, u4], tools: proc1.tools }), { sessionId: piSessionId })
+					.result();
+				assert.equal(abortStep1.stopReason, "toolUse", abortStep1.errorMessage);
+				const abortCall = abortStep1.content.find((c): c is ToolCall => c.type === "toolCall");
+				assert.ok(abortCall);
+				const abortMirror = proc1.mirrorTools.find((t) => t.name === abortCall.name);
+				assert.ok(abortMirror);
+				const abortExec = await abortMirror.execute(abortCall.id, abortCall.arguments, undefined, undefined, interactiveToolContext(root));
+				const abortTr1: ToolResultMessage = {
+					role: "toolResult",
+					toolCallId: abortCall.id,
+					toolName: abortCall.name,
+					content: abortExec.content,
+					isError: false,
+					timestamp: 7,
+				};
+				const ac = new AbortController();
+				const abortedPromise = proc1.coordinator
+					.streamSimple(
+						TEST_MODEL,
+						normalizeContext({ messages: [...historyBefore4, u4, abortStep1, abortTr1], tools: proc1.tools }),
+						{ sessionId: piSessionId, signal: ac.signal },
+					)
+					.result();
+				setTimeout(() => ac.abort(), 80);
+				const a4Aborted = await abortedPromise;
+				assert.equal(a4Aborted.stopReason, "aborted");
+				const historyAfter4 = [...historyBefore4, u4, abortStep1, abortTr1, a4Aborted];
+				await proc1.coordinator.persistTurnAnchor(historyAfter4, piSessionId);
+				assert.equal(entries.length, 4);
+
+				await proc1.coordinator.dispose();
+
+				// Fresh Pi process (`pi --continue`) resumes cleanly after the aborted mirror-tool turn.
+				fs.rmSync(mock.callsLog, { force: true });
+				const proc2 = startCoordinator();
+				try {
+					const u5 = makeUser("SQLITE_NORMAL_TURN:after-restart", 8);
+					typedByHuman(proc2.coordinator.humanPromptGate, u5);
+					const sent2: unknown[] = [];
+					const a5 = await proc2.coordinator
+						.streamSimple(
+							TEST_MODEL,
+							normalizeContext({ messages: [...historyAfter4, u5], tools: proc2.tools }),
+							{ sessionId: piSessionId, onPayload: (payload) => { sent2.push(payload); } },
+						)
+						.result();
+					assert.equal(a5.stopReason, "stop", a5.errorMessage);
+					assert.equal(a5.responseId, a1.responseId);
+					const methods2 = readMockCalls(mock.callsLog).map((c) => c.method);
+					assert.ok(methods2.includes("session/resume"), methods2.join(","));
+					assert.ok(!methods2.includes("session/new"), methods2.join(","));
+					assert.equal(sent2.length, 1);
+					assert.deepEqual(promptOfPayload(sent2[0]), [{ type: "text", text: "SQLITE_NORMAL_TURN:after-restart" }]);
+				} finally {
+					await proc2.coordinator.dispose();
+				}
+
+				// Branching back to Turn 1 (before Turn 2 reached agy) must still refuse as diverged.
+				fs.rmSync(mock.callsLog, { force: true });
+				const proc3 = startCoordinator();
+				try {
+					const uBranch = makeUser("SQLITE_NORMAL_TURN:branched-back", 9);
+					typedByHuman(proc3.coordinator.humanPromptGate, uBranch);
+					const branched = await proc3.coordinator
+						.streamSimple(
+							TEST_MODEL,
+							normalizeContext({ messages: [u1, a1, uBranch], tools: proc3.tools }),
+							{ sessionId: piSessionId },
+						)
+						.result();
+					assert.equal(branched.stopReason, "error");
+					assert.match(branched.errorMessage ?? "", /refusing to continue from this point/);
+					const methods3 = readMockCalls(mock.callsLog).map((c) => c.method);
+					assert.ok(!methods3.includes("session/resume"), methods3.join(","));
+					assert.ok(!methods3.includes("session/prompt"), methods3.join(","));
+				} finally {
+					await proc3.coordinator.dispose();
+				}
+			} finally {
+				await proc1.coordinator.dispose();
+			}
+		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});

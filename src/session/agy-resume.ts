@@ -49,7 +49,7 @@ export async function checkAgyConversationSinceAnchor(
 	return prompts > 0 ? "prompted" : "continued";
 }
 
-async function countUserInputStepsSince(
+export async function countUserInputStepsSince(
 	config: BridgeConfig,
 	agySessionId: string,
 	fromStep: number,

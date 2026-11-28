@@ -35,6 +35,11 @@ const SUBSCRIPTION_REQUIRED = /\bSUBSCRIPTION_REQUIRED\b/;
 // so later prompts on the same session fail until the user starts a fresh session.
 const INVALID_THINKING_SIGNATURE =
 	/\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)|\bINVALID_THINKING_SIGNATURE\b/;
+// A corrupted or half-written image/file read into agy's trajectory stays in native history,
+// so later prompts on the same session keep failing with 400 INVALID_MEDIA until /new.
+const INVALID_MEDIA_CODE = /\bINVALID_MEDIA\b/;
+const INVALID_MEDIA_MESSAGE =
+	/^Unable to process input: the file or media data is empty, corrupted, or malformed\.?$/i;
 
 const RESET_TIMESTAMP = /\bquotaResetTimeStamp:"?([^\s\]",]+)"?/;
 const RESET_DELAY = /\bquotaResetDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?!\w|\.\d)/;
@@ -57,6 +62,7 @@ const GO_DURATION_UNIT_MS: Readonly<Record<string, number>> = {
 export type AntigravityTurnOutcomeKind =
 	| "quota"
 	| "invalid_thinking_signature"
+	| "invalid_media"
 	| "validation_required"
 	| "subscription_required"
 	| "api_error";
@@ -295,6 +301,52 @@ function extractValidationRequired(text: string): { readonly validationUrl?: str
 	return undefined;
 }
 
+function hasInvalidMediaError(text: string, apiError: ParsedApiError | undefined): boolean {
+	for (const match of text.matchAll(ERROR_JSON_START)) {
+		if (match.index === undefined) continue;
+		const json = balancedJsonObject(text, match.index);
+		if (json === undefined) continue;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(json);
+		} catch {
+			continue;
+		}
+		if (!isRecord(parsed) || !isRecord(parsed.error)) {
+			continue;
+		}
+		const errorObj = parsed.error;
+		if (
+			errorObj.code !== 400 ||
+			errorObj.status !== "INVALID_ARGUMENT" ||
+			!Array.isArray(errorObj.details)
+		) {
+			continue;
+		}
+		for (const detail of errorObj.details) {
+			if (!isRecord(detail)) continue;
+			const detailType = detail["@type"];
+			if (
+				detailType !== undefined &&
+				detailType !== "type.googleapis.com/google.rpc.ErrorInfo"
+			) {
+				continue;
+			}
+			if (detail.reason === "INVALID_MEDIA") {
+				return true;
+			}
+		}
+	}
+	if (INVALID_MEDIA_CODE.test(text)) {
+		return true;
+	}
+	return (
+		apiError?.httpStatus === 400 &&
+		apiError.status === "INVALID_ARGUMENT" &&
+		INVALID_MEDIA_MESSAGE.test(apiError.message)
+	);
+}
+
 const NON_RETRYABLE_BACKEND_ERROR_FALLBACK =
 	"Antigravity stopped this turn because of a backend error. Send your message again to try again.";
 
@@ -372,6 +424,15 @@ export function classifyAntigravityTurnOutcome(
 			httpStatus: 400,
 			message:
 				"Antigravity rejected a saved thinking block signature in this session. Start a fresh session with /new to continue.",
+		};
+	}
+
+	if (hasInvalidMediaError(text, apiError)) {
+		return {
+			kind: "invalid_media",
+			httpStatus: 400,
+			message:
+				"Antigravity rejected an empty, corrupted, or malformed file or media item saved in this session. Start a fresh session with /new to continue.",
 		};
 	}
 

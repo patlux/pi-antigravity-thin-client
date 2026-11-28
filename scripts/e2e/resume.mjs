@@ -277,6 +277,34 @@ async function main() {
 	check("6 sends only the typed prompt", () => assert.deepEqual(promptsSent(afterStop), typedPrompt("after stop eta")));
 	await quit(target);
 
+	// 7. A turn runs a tool and ends with an upstream 400 error; Pi quits and `pi --continue` resumes it.
+	target = await startPi([]);
+	mark = calls().length;
+	await type(target, "fail after a tool theta");
+	await waitFor(target, /Request contains an invalid argument/);
+	await sleep(600);
+	show("7: the failed turn", target);
+	const failedConversation = prompts(mark)[0]?.sessionId;
+	assert.ok(failedConversation, "the failing prompt reached the mock");
+	await quit(target);
+	target = await startPi(["--continue"]);
+	const afterError = calls().length;
+	await type(target, "after error restart iota");
+	await waitFor(target, /heard: after error restart iota|refusing/);
+	show("7: pi --continue after failed turn", target);
+	check("7 reattaches to the same agy conversation after error and restart", () => {
+		assert.doesNotMatch(pane(target), /refusing/);
+		assert.ok(
+			calls().slice(afterError).some((call) => call.method === "session/resume" && call.sessionId === failedConversation),
+			"session/resume on the failed conversation",
+		);
+		assert.ok(!calls().slice(afterError).some((call) => call.method === "session/new"), "no new agy conversation");
+		assert.equal(prompts(afterError)[0]?.sessionId, failedConversation);
+		assert.match(pane(target), /turn=2 heard: after error restart iota/);
+	});
+	check("7 sends only the typed prompt", () => assert.deepEqual(promptsSent(afterError), typedPrompt("after error restart iota")));
+	await quit(target);
+
 	check("only the typed prompts reached agy", () =>
 		assert.deepEqual(promptsSent(0), [
 			...typedPrompt("first question alpha"),
@@ -285,6 +313,8 @@ async function main() {
 			...typedPrompt("imported question epsilon"),
 			...typedPrompt("run a tool and keep working zeta"),
 			...typedPrompt("after stop eta"),
+			...typedPrompt("fail after a tool theta"),
+			...typedPrompt("after error restart iota"),
 		]));
 }
 

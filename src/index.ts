@@ -388,6 +388,10 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 			if (stopReason === "aborted" || event.outcome === "aborted") {
 				coordinator.cancelActiveTurnForPiSession(ctx.sessionManager.getSessionId());
 			}
+			if (stopReason === "aborted" || stopReason === "error") {
+				const visible = extractVisibleMessages(event.context.llmMessages);
+				await coordinator.persistTurnAnchor(visible, ctx.sessionManager.getSessionId());
+			}
 			updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
 			return;
 		}

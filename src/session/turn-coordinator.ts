@@ -100,7 +100,7 @@ import {
 	readSqliteGenerationUsagesSinceWithRetry,
 	waitForSqliteToolStepsSettled,
 } from "./checkpoint-sync.ts";
-import { checkAgyConversationSinceAnchor } from "./agy-resume.ts";
+import { checkAgyConversationSinceAnchor, countUserInputStepsSince } from "./agy-resume.ts";
 import { isAgyOwnedMirrorStep } from "./aborted-agy-turn.ts";
 import {
 	ANTIGRAVITY_QUOTA_EXCEEDED_PREFIX,
@@ -409,6 +409,8 @@ interface ManagedSessionLedger {
 	lastActivityAtMs: number;
 	/** Fork (idle-release.ts): transcript digest of the last turn anchor written for this session. */
 	anchoredTranscriptDigest?: string;
+	/** Fork: SQLite step watermark captured before the first `session/prompt` of the current turn. */
+	lastPromptStartStepIdx?: number;
 }
 
 const DEFAULT_SESSION_KEY = "__default_pi_session__";
@@ -686,22 +688,33 @@ export class TurnCoordinator {
 		messagesSnapshot?: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
 		piSessionId?: string,
 	): Promise<void> {
-		if (messagesSnapshot && messagesSnapshot.length > 0) {
-			const tail = messagesSnapshot[messagesSnapshot.length - 1];
-			if (
-				tail.role === "assistant" &&
-				(tail.stopReason === "aborted" ||
-					tail.stopReason === "error" ||
-					tail.stopReason === "toolUse")
-			) {
-				return;
-			}
+		const tail =
+			messagesSnapshot && messagesSnapshot.length > 0
+				? messagesSnapshot[messagesSnapshot.length - 1]
+				: undefined;
+		if (
+			tail &&
+			(tail.role === "toolResult" ||
+				(tail.role === "assistant" && tail.stopReason === "toolUse"))
+		) {
+			return;
 		}
+		const isFailedOrAbortedTurn =
+			tail?.role === "assistant" &&
+			(tail.stopReason === "aborted" || tail.stopReason === "error");
 
 		const key = this.resolveCurrentPiSessionKey(piSessionId);
 		const ledger = this.ledgers.get(key);
 		if (!ledger || ledger.activePump || ledger.parkedCalls.size > 0) {
 			return;
+		}
+		if (isFailedOrAbortedTurn) {
+			// Fork: in agy-tools mode, anchor a settled error/aborted turn only when this turn's
+			// prompt actually reached agy so idle-release and `pi --continue` can still resume it.
+			// Locally refused turns and pi-tools/hybrid turns must never advance the anchor.
+			if (ledger.toolMode !== "agy-tools" || ledger.lastPromptStartStepIdx === undefined) {
+				return;
+			}
 		}
 
 		const settled = await this.waitForInFlightPrompt(ledger, 1_500);
@@ -709,12 +722,31 @@ export class TurnCoordinator {
 			return;
 		}
 
+		const promptStartStepIdx = ledger.lastPromptStartStepIdx;
+		ledger.lastPromptStartStepIdx = undefined;
+
+		const dbCheckpoint = await captureSqliteCheckpoint(this.currentConfig, ledger.agySessionId);
+		if (isFailedOrAbortedTurn) {
+			if (!dbCheckpoint || promptStartStepIdx === undefined) {
+				return;
+			}
+			const recordedPrompts = await countUserInputStepsSince(
+				this.currentConfig,
+				ledger.agySessionId,
+				promptStartStepIdx + 1,
+			);
+			if (recordedPrompts === undefined || recordedPrompts <= 0) {
+				return;
+			}
+		}
+		if (ledger.activePump || ledger.parkedCalls.size > 0 || ledger.inFlightPrompt) {
+			return;
+		}
+
 		if (messagesSnapshot) {
 			ledger.syncedMessageCount = messagesSnapshot.length;
 			ledger.syncedTranscriptDigest = computeTranscriptDigest(messagesSnapshot);
 		}
-
-		const dbCheckpoint = await captureSqliteCheckpoint(this.currentConfig, ledger.agySessionId);
 		const anchor: AgySessionAnchor = {
 			version: 1,
 			agySessionId: ledger.agySessionId,
@@ -1269,6 +1301,9 @@ export class TurnCoordinator {
 					primaryLedger.parkedCalls.size > 0 ||
 					primaryLedger.detachedCallIds.size > 0),
 		);
+		if (primaryLedger && !continuesActiveTurn) {
+			primaryLedger.lastPromptStartStepIdx = undefined;
+		}
 		this.humanPromptGate.authorize(trailingUserMessages(visibleMessages), continuesActiveTurn);
 
 		// 2. 优先检查活跃轮次续接（2a / 2b）：不因中途编辑 AGENTS.md / SKILL.md 改变 mountDigest 而跳过挂起结算导致死锁，
@@ -3107,6 +3142,9 @@ export class TurnCoordinator {
 		ledger.anchoredTranscriptDigest = undefined;
 		pump.finished = false;
 		pump.turnStartStepIdx = snapshotTurnStepWatermark(this.currentConfig, ledger.agySessionId);
+		if (ledger.lastPromptStartStepIdx === undefined) {
+			ledger.lastPromptStartStepIdx = pump.turnStartStepIdx;
+		}
 		pump.lastActivityAtMs = Date.now();
 
 		let trackedRef: Promise<void> | undefined;

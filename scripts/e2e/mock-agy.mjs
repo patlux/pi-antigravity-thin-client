@@ -72,7 +72,11 @@ function createConversation(id) {
 function appendSteps(id, types) {
 	const db = getConversationDb(id);
 	const next = db.prepare("SELECT COALESCE(MAX(idx) + 1, 0) AS idx FROM steps").get().idx;
-	types.forEach((type, i) => db.prepare("INSERT INTO steps (idx, step_type, status) VALUES (?, ?, 3)").run(next + i, type));
+	types.forEach((entry, i) => {
+		const type = typeof entry === "number" ? entry : entry.type;
+		const payload = typeof entry === "number" || !entry.payload ? null : Buffer.from(entry.payload, "utf8");
+		db.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, 3, ?)").run(next + i, type, payload);
+	});
 	const prompts = db.prepare("SELECT COUNT(*) AS n FROM steps WHERE step_type = 14").get().n;
 	return prompts;
 }
@@ -149,6 +153,23 @@ rl.on("line", (line) => {
 				update(p.sessionId, { sessionUpdate: "tool_call", toolCallId: "mock-tool-1", title: "echo mock tool", kind: "execute", status: "pending", rawInput: { CommandLine: "echo mock tool" } });
 				update(p.sessionId, { sessionUpdate: "tool_call_update", toolCallId: "mock-tool-1", status: "completed", rawOutput: "MOCK TOOL OUTPUT" });
 				runningPrompts.set(p.sessionId, msg.id);
+				return;
+			}
+			if (text.startsWith("fail after a tool")) {
+				appendSteps(p.sessionId, [
+					14,
+					21,
+					{ type: 17, payload: "INVALID_ARGUMENT (code 400): Request contains an invalid argument." },
+				]);
+				const h = readHistory(p.sessionId);
+				h.items.push({ role: "user", text });
+				writeHistory(p.sessionId, h);
+				update(p.sessionId, { sessionUpdate: "tool_call", toolCallId: "mock-tool-err-1", title: "echo before error", kind: "execute", status: "pending", rawInput: { CommandLine: "echo before error" } });
+				update(p.sessionId, { sessionUpdate: "tool_call_update", toolCallId: "mock-tool-err-1", status: "completed", rawOutput: "MOCK TOOL BEFORE ERROR" });
+				setTimeout(() => {
+					update(p.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.\n" } });
+					reply({ stopReason: "end_turn" });
+				}, 50);
 				return;
 			}
 			const turn = appendSteps(p.sessionId, [14, 15]);
