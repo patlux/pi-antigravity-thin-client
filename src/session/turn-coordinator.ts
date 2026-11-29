@@ -3099,7 +3099,7 @@ export class TurnCoordinator {
 			ledger.appliedThoughtLevel = resolved.effectiveEffort;
 		}
 
-		if (ledger.toolMode !== "pi-tools") {
+		if (ledger.toolMode !== "pi-tools" && this.currentConfig.agyExecutionMode !== undefined) {
 			const effectiveMode = this.resolveEffectiveExecutionMode(
 				ledger,
 				this.currentConfig.agyExecutionMode,

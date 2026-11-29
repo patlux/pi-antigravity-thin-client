@@ -33,8 +33,13 @@ export interface BridgeConfig {
 	agyInheritMcp: AutoBoolean;
 	/** 是否将本机 AGY 的通用 Skills 反向发现并注册到 Pi */
 	shareAgySkillsToPi: boolean;
-	/** AGY 原生执行模式 */
-	agyExecutionMode: AgyExecutionMode;
+	/**
+	 * Optional override for agy's own execution mode (`session/set_config_option`).
+	 * Left unset by default so Antigravity keeps the `agentMode` configured in
+	 * `~/.gemini/antigravity-cli/settings.json` unless overridden via `antigravity.json`
+	 * or `/agy agent-mode`.
+	 */
+	agyExecutionMode?: AgyExecutionMode;
 	/** 在 agy-tools / hybrid 模式下可选指定的自定义 Agent 名称 */
 	agyCustomAgent?: string;
 	/** 是否启用 --process-per-session 以开启原生 HTTP MCP 隔离进程 */
@@ -79,7 +84,6 @@ export const DEFAULT_BRIDGE_CONFIG: Readonly<BridgeConfig> = {
 	agyInheritCustomizations: "auto",
 	agyInheritMcp: "auto",
 	shareAgySkillsToPi: false,
-	agyExecutionMode: "default",
 	processPerSession: true,
 	enableSqliteFork: true,
 	sandbox: false,

@@ -355,7 +355,7 @@ async function handleStatusSubcommand(
 			: []),
 		`Subscription: ${telemetry.tier ? `${telemetry.tier.name}` : "known after the first connection"}`,
 		"Thin client: Antigravity's own tools; Pi MCP, skills and AGENTS.md are never passed on",
-		`agy execution mode: ${cfg.agyExecutionMode}`,
+		`agy execution mode: ${cfg.agyExecutionMode ?? "from agy settings"}`,
 		`Active session: ${telemetry.agySessionId ?? "none (created with the next prompt)"}`,
 	];
 
@@ -384,7 +384,7 @@ async function handleAgentModeSubcommand(
 			return;
 		}
 		const picked = await ctx.ui.select(
-			`agy execution mode (current: ${coordinator.config.agyExecutionMode})`,
+			`agy execution mode (current: ${coordinator.config.agyExecutionMode ?? "from agy settings"})`,
 			[
 				"default — ask before edits and commands, as the permission settings say",
 				"accept-edits — approve file edits in the workspace automatically",

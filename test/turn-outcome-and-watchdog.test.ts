@@ -1155,6 +1155,90 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 		}
 	});
 
+	it("preserves agy's own agentMode from settings.json when agyExecutionMode is not configured", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-inherit-mode-"));
+		const { binPath, logPath } = writeScenarioMockAgy(tmpRoot, {
+			configOptions: [
+				{
+					id: "custom_model_opt",
+					name: "Model",
+					category: "model",
+					type: "select",
+					currentValue: "gemini-4-neon",
+					options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
+				},
+				{
+					id: "custom_mode_opt",
+					name: "Mode",
+					category: "mode",
+					type: "select",
+					currentValue: "accept-edits",
+					options: [
+						{ value: "default", name: "Default" },
+						{ value: "accept-edits", name: "Accept Edits" },
+						{ value: "plan", name: "Plan" },
+					],
+				},
+			],
+		});
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "agy-tools",
+			agyBin: binPath,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		};
+		assert.equal(cfg.agyExecutionMode, undefined);
+		const broker = new AgyTurnMirrorBroker();
+		const coord = new TurnCoordinator(createStubPiApi(), new AcpProcessManager(), broker, cfg);
+		coord.setActiveContext(
+			interactiveContext(tmpRoot, { sessionManager: { getSessionId: () => "pi-inherit-mode" } }),
+		);
+		const tools = createAgyMirrorToolDefinitions(broker).map((t) => ({
+			name: t.name,
+			description: t.description,
+			parameters: t.parameters,
+		}));
+
+		try {
+			const u1: UserMessage = { role: "user", content: "KEEP_AGY_SETTINGS_MODE", timestamp: 1 };
+			typedByHuman(coord.humanPromptGate, u1);
+			const r1 = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1], tools }), {
+					sessionId: "pi-inherit-mode",
+				})
+				.result();
+			assert.equal(r1.stopReason, "stop", r1.errorMessage);
+
+			const modeCallsAfterTurn1 = readRecordedCalls(logPath).filter(
+				(c) => c.method === "session/set_config_option" && c.params?.configId === "custom_mode_opt",
+			);
+			assert.equal(
+				modeCallsAfterTurn1.length,
+				0,
+				"unset agyExecutionMode must not override agy's own agentMode",
+			);
+
+			coord.setConfig({ ...cfg, agyExecutionMode: "plan" });
+			const u2: UserMessage = { role: "user", content: "OVERRIDE_TO_PLAN", timestamp: 2 };
+			typedByHuman(coord.humanPromptGate, u2);
+			const r2 = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1, r1, u2], tools }), {
+					sessionId: "pi-inherit-mode",
+				})
+				.result();
+			assert.equal(r2.stopReason, "stop", r2.errorMessage);
+
+			const modeCallsAfterTurn2 = readRecordedCalls(logPath).filter(
+				(c) => c.method === "session/set_config_option" && c.params?.configId === "custom_mode_opt",
+			);
+			assert.equal(modeCallsAfterTurn2.length, 1);
+			assert.equal(modeCallsAfterTurn2[0]?.params?.value, "plan");
+		} finally {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
 	it("forwards out-of-turn usage_update to outOfTurnListener and updates telemetry", async () => {
 		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-oot-usage-"));
 		const { binPath } = writeScenarioMockAgy(tmpRoot);
