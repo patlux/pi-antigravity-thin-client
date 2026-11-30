@@ -24,6 +24,8 @@ export interface BackgroundCoordinatorLike {
 	getActiveContext(): ExtensionContext | undefined;
 	getTelemetrySnapshot(piSessionId: string): { agySessionId?: string };
 	isAgySessionAlive(agySessionId: string): boolean;
+	isAgyTurnActive?(agySessionId: string): boolean;
+	getLastAgyTurnEndStep?(agySessionId: string): number | undefined;
 }
 
 function recordedStartSteps(ctx: ExtensionContext | undefined, agySessionId: string): Set<number> {
@@ -165,6 +167,7 @@ export class BackgroundActivityController {
 				".system_generated",
 			),
 			isAlive: () => this.coordinator.isAgySessionAlive(agySessionId),
+			isTurnActive: () => Boolean(this.coordinator.isAgyTurnActive?.(agySessionId)),
 			onSnapshot: (snapshot) => {
 				if (this.watcher !== watcher) return;
 				this.snapshot = snapshot;
@@ -209,6 +212,36 @@ export class BackgroundActivityController {
 		return subagentStartNote(args, single ? this.watcher?.findSubagent(role) : undefined);
 	}
 
+	/**
+	 * Reuses the active incremental watcher to report whether agy has turn-blocking
+	 * background work (non-daemon tasks/timers, working subagents, working swarm workers).
+	 * Returns `undefined` when this controller is not currently watching `agySessionId`.
+	 */
+	hasTurnBlockingWork(agySessionId: string): boolean | undefined {
+		const watcher = this.watcher;
+		if (!watcher || watcher.agySessionId !== agySessionId) return undefined;
+		try {
+			return watcher.hasPendingWork({
+				includeDaemons: false,
+				includeParkedSwarm: false,
+				includeRunningTurns: false,
+			});
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * Marks turns already present in the transcript when a Pi-owned ACP turn ends so
+	 * work that streamed live inside `session/prompt` (agy >= 1.5.20) is never duplicated
+	 * as an out-of-turn autonomous card.
+	 */
+	noteTurnEnded(agySessionId: string): void {
+		const watcher = this.watcher;
+		if (!watcher || watcher.agySessionId !== agySessionId) return;
+		watcher.suppressKnownTurns();
+	}
+
 	stop(): void {
 		this.watcher?.stop();
 		this.watcher = undefined;
@@ -238,6 +271,9 @@ export class BackgroundActivityController {
 
 	private record(agySessionId: string, turn: AutonomousTurn): void {
 		if (this.watcher?.agySessionId !== agySessionId) return;
+		if (this.coordinator.isAgyTurnActive?.(agySessionId)) return;
+		const coveredStep = this.coordinator.getLastAgyTurnEndStep?.(agySessionId);
+		if (coveredStep !== undefined && turn.startStep <= coveredStep) return;
 		const ctx = this.coordinator.getActiveContext();
 		if (!ctx || ctx.model?.provider !== ANTIGRAVITY_PROVIDER_ID) return;
 		let piSessionId: string | undefined;

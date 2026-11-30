@@ -153,12 +153,23 @@ export interface ActivitySnapshot {
 	runningTurn?: AutonomousTurn;
 }
 
+export interface PendingWorkOptions {
+	/** Include `IsDaemon: true` background tasks/crons (default `true`, safe for idle release). */
+	includeDaemons?: boolean;
+	/** Include parked swarm workers sleeping on the board (default `true`, safe for idle release). */
+	includeParkedSwarm?: boolean;
+	/** Include autonomous turns still in progress (default `true`, safe for idle release). */
+	includeRunningTurns?: boolean;
+}
+
 export interface ActivityWatcherOptions {
 	agySessionId: string;
 	/** `<app data>/brain/<conversation>/.system_generated` */
 	systemDir: string;
 	/** False once agy's process is gone: its tasks cannot run any more. */
 	isAlive: () => boolean;
+	/** True while a Pi turn owns an active ACP `session/prompt` for this conversation. */
+	isTurnActive?: () => boolean;
 	onSnapshot: (snapshot: ActivitySnapshot) => void;
 	/** Called once per finished or interrupted autonomous turn. */
 	onTurnFinished: (turn: AutonomousTurn) => void;
@@ -361,6 +372,56 @@ export class AgyActivityWatcher {
 		return true;
 	}
 
+	/**
+	 * True while agy has unfinished background work in this conversation: an unfinished
+	 * background command, timer or cron task, a running autonomous turn, or a working
+	 * subagent or active swarm member.
+	 */
+	hasPendingWork(options: PendingWorkOptions = {}): boolean {
+		const includeDaemons = options.includeDaemons ?? true;
+		const includeParkedSwarm = options.includeParkedSwarm ?? true;
+		const includeRunningTurns = options.includeRunningTurns ?? true;
+		const activity = this.refresh();
+		if (activity.tasks.some((task) => !task.finished && (includeDaemons || !task.daemon))) {
+			return true;
+		}
+		if (includeRunningTurns && activity.turns.some((turn) => turn.state === "running")) {
+			return true;
+		}
+		const swarmRecords = this.readSwarmMemberRecords();
+		const swarmMembers = this.deriveSwarmMembers(swarmRecords);
+		if (
+			swarmMembers.some(
+				(member) => member.state === "working" || (includeParkedSwarm && member.state === "parked"),
+			)
+		) {
+			return true;
+		}
+		const swarmConversationIds = new Set(swarmRecords.map((record) => record.conversationId));
+		return this.subagents().some(
+			(status) => !swarmConversationIds.has(status.conversationId) && status.state === "working",
+		);
+	}
+
+	/**
+	 * Marks every currently visible autonomous turn (running or finished) as already
+	 * covered by the Pi turn that just ended, so a late transcript flush does not emit
+	 * a duplicate out-of-turn card for work that streamed live inside `session/prompt`.
+	 */
+	suppressKnownTurns(): void {
+		let activity: AgyActivity;
+		try {
+			activity = this.refresh();
+		} catch {
+			return;
+		}
+		for (const turn of activity.turns) {
+			this.emittedTurns.add(turn.startStep);
+			this.truncatedTurnWait.delete(turn.startStep);
+		}
+		this.publishSnapshot(activity);
+	}
+
 	poll(): void {
 		let activity: AgyActivity;
 		try {
@@ -370,10 +431,11 @@ export class AgyActivityWatcher {
 		}
 		const now = this.options.now?.() ?? Date.now();
 		const baseline = this.baselineStep ?? -1;
+		const turnActive = this.options.isTurnActive?.() ?? false;
 		for (const turn of activity.turns) {
 			if (turn.state === "running" || turn.startStep <= baseline) continue;
 			if (this.emittedTurns.has(turn.startStep)) continue;
-			if (this.options.alreadyRecorded?.(turn.startStep)) {
+			if (turnActive || this.options.alreadyRecorded?.(turn.startStep)) {
 				this.emittedTurns.add(turn.startStep);
 				this.truncatedTurnWait.delete(turn.startStep);
 				continue;
@@ -438,11 +500,13 @@ export class AgyActivityWatcher {
 			const tail = this.readLogTail(task.taskId);
 			if (tail) logTails.set(task.taskId, tail);
 		}
-		const runningTurn = alive
-			? activity.turns.find(
-					(turn) => turn.state === "running" && turn.startStep > (this.baselineStep ?? -1),
-				)
-			: undefined;
+		const turnActive = this.options.isTurnActive?.() ?? false;
+		const runningTurn =
+			alive && !turnActive
+				? activity.turns.find(
+						(turn) => turn.state === "running" && turn.startStep > (this.baselineStep ?? -1),
+					)
+				: undefined;
 		const snapshot: ActivitySnapshot = {
 			agySessionId: this.agySessionId,
 			tasks,

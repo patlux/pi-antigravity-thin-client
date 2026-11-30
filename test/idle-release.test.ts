@@ -53,6 +53,22 @@ describe("idle release of agy processes", () => {
 			assert.equal(agyHasPendingWork(config, CONV), true);
 			writeTranscript(brain, [...backgroundTaskLines(brain), ...finishedLines()]);
 			assert.equal(agyHasPendingWork(config, CONV), false);
+
+			// Daemon tasks and parked swarm workers keep idle-release from killing agy,
+			// while turn-blocking checks exclude them.
+			const daemonLines = [
+				line({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-25T13:54:21Z", content: "start dev server" }),
+				line({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-25T13:54:22Z", tool_calls: [{ name: "run_command", args: { CommandLine: "\"npm run dev\"", IsDaemon: "true", WaitMsBeforeAsync: "500" } }] }),
+				line({ step_index: 2, source: "MODEL", type: "GENERIC", status: "RUNNING", created_at: "2026-11-25T13:54:25Z", content: `Tool is running as a background task with task id: ${CONV}/task-2\nTask Description: npm run dev\nTask logs are available at: file://${brain}/${CONV}/.system_generated/tasks/task-2.log` }),
+				line({ step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-25T13:54:27Z", content: "Dev server started." }),
+			];
+			writeTranscript(brain, daemonLines);
+			assert.equal(agyHasPendingWork(config, CONV), true, "idle-release keeps agy alive for daemon tasks");
+			assert.equal(
+				agyHasPendingWork(config, CONV, { includeDaemons: false, includeParkedSwarm: false, includeRunningTurns: false }),
+				false,
+				"turn-blocking check ignores daemon tasks",
+			);
 		});
 	});
 

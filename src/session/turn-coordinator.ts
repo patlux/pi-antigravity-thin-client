@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import {
 	getCurrentSystemPrompt,
 	getCurrentTools,
@@ -58,9 +59,11 @@ import {
 } from "../catalog/model-discovery.ts";
 import {
 	type BridgeConfig,
+	resolveAgyAppDataDir,
 	resolveEffectiveFlags,
 	type ToolMode,
 } from "../config.ts";
+import { AgyActivityWatcher } from "../background/activity-watcher.ts";
 import {
 	LocalHttpMcpBridge,
 	type ParkedToolCall,
@@ -411,6 +414,8 @@ interface ManagedSessionLedger {
 	anchoredTranscriptDigest?: string;
 	/** Fork: SQLite step watermark captured before the first `session/prompt` of the current turn. */
 	lastPromptStartStepIdx?: number;
+	/** Fork: highest SQLite step index observed when the most recent Pi-owned turn finished. */
+	lastTurnEndStepIdx?: number;
 }
 
 const DEFAULT_SESSION_KEY = "__default_pi_session__";
@@ -466,6 +471,8 @@ export class TurnCoordinator {
 	/** Local `session/update` trace, enabled with `PI_AGY_TRACE`. */
 	readonly updateTrace = new AcpUpdateTrace();
 	private outOfTurnListener?: (agySessionId: string, update: AcpSessionUpdatePayload) => void;
+	private turnBlockingWorkChecker?: (agySessionId: string) => boolean | undefined;
+	private turnEndedListener?: (agySessionId: string) => void;
 	private promptInactivityTimeoutMs = DEFAULT_PROMPT_INACTIVITY_TIMEOUT_MS;
 	private activeDialogDepth = 0;
 	/** Fork (idle-release.ts): `streamSimple` calls that have not finished yet. */
@@ -567,6 +574,21 @@ export class TurnCoordinator {
 		this.outOfTurnListener = listener;
 	}
 
+	/**
+	 * Optional incremental pending-work checker (from BackgroundActivityController) so the
+	 * inactivity watchdog can reuse its open transcript reader instead of re-reading from byte 0.
+	 */
+	setTurnBlockingWorkChecker(
+		checker: ((agySessionId: string) => boolean | undefined) | undefined,
+	): void {
+		this.turnBlockingWorkChecker = checker;
+	}
+
+	/** Notified when a Pi-owned ACP turn ends so background cards do not duplicate in-turn work. */
+	setTurnEndedListener(listener: ((agySessionId: string) => void) | undefined): void {
+		this.turnEndedListener = listener;
+	}
+
 	/** Overrides the prompt inactivity watchdog timeout in milliseconds (<= 0 disables it). */
 	setPromptInactivityTimeoutMs(ms: number): void {
 		if (!Number.isFinite(ms) || ms <= 0) {
@@ -638,6 +660,29 @@ export class TurnCoordinator {
 	/** Whether the agy process serving this conversation is still running. */
 	isAgySessionAlive(agySessionId: string): boolean {
 		return Boolean(this.ledgersByAgyId.get(agySessionId)?.conn.isAlive);
+	}
+
+	/** Whether a Pi turn currently owns an active ACP `session/prompt` on this conversation. */
+	isAgyTurnActive(agySessionId: string): boolean {
+		return Boolean(this.ledgersByAgyId.get(agySessionId)?.activePump);
+	}
+
+	/** Highest SQLite step index observed when the latest Pi-owned turn ended on this conversation. */
+	getLastAgyTurnEndStep(agySessionId: string): number | undefined {
+		return this.ledgersByAgyId.get(agySessionId)?.lastTurnEndStepIdx;
+	}
+
+	private finishActivePump(ledger: ManagedSessionLedger): void {
+		const maxStep = snapshotTurnStepWatermark(this.currentConfig, ledger.agySessionId);
+		if (maxStep >= 0) {
+			ledger.lastTurnEndStepIdx = Math.max(ledger.lastTurnEndStepIdx ?? -1, maxStep);
+		}
+		ledger.activePump = undefined;
+		try {
+			this.turnEndedListener?.(ledger.agySessionId);
+		} catch {
+			// Display listeners must not disturb turn completion.
+		}
 	}
 
 	/** 用户主动取消某个正在执行的 AGY 原生会话 */
@@ -879,7 +924,7 @@ export class TurnCoordinator {
 		if (ledger.activePump) {
 			ledger.activePump.finished = true;
 		}
-		ledger.activePump = undefined;
+		this.finishActivePump(ledger);
 		ledger.conn.notify("session/cancel", { sessionId: ledger.agySessionId });
 	}
 
@@ -3317,6 +3362,7 @@ export class TurnCoordinator {
 	}
 
 	private async shiftPumpItemWithWatchdog(
+		ledger: ManagedSessionLedger,
 		pump: ActiveTurnPump,
 		signal?: AbortSignal,
 	): Promise<PumpQueueItem> {
@@ -3337,15 +3383,52 @@ export class TurnCoordinator {
 		}
 
 		const timeoutMs = this.promptInactivityTimeoutMs;
+		const backgroundRecheckMs = Math.max(10, Math.min(30_000, Math.floor(timeoutMs / 2)));
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let timedOut = false;
+		let pausedForBackground = false;
+		let fallbackWatcher: AgyActivityWatcher | undefined;
 
-		const scheduleCheck = () => {
+		const hasTurnBlockingBackgroundWork = (): boolean => {
+			if (!ledger.conn.isAlive || ledger.toolMode === "pi-tools") {
+				return false;
+			}
+			const fromController = this.turnBlockingWorkChecker?.(ledger.agySessionId);
+			if (fromController !== undefined) {
+				return fromController;
+			}
+			try {
+				if (!fallbackWatcher) {
+					fallbackWatcher = new AgyActivityWatcher({
+						agySessionId: ledger.agySessionId,
+						systemDir: path.join(
+							resolveAgyAppDataDir(this.currentConfig),
+							"brain",
+							ledger.agySessionId,
+							".system_generated",
+						),
+						isAlive: () => ledger.conn.isAlive,
+						onSnapshot: () => {},
+						onTurnFinished: () => {},
+					});
+				}
+				return fallbackWatcher.hasPendingWork({
+					includeDaemons: false,
+					includeParkedSwarm: false,
+					includeRunningTurns: false,
+				});
+			} catch {
+				return false;
+			}
+		};
+
+		const scheduleCheck = (overrideDelayMs?: number) => {
 			if (waitController.signal.aborted) return;
 			const delay =
-				this.activeDialogDepth > 0
+				overrideDelayMs ??
+				(this.activeDialogDepth > 0
 					? timeoutMs
-					: Math.max(1, timeoutMs - (Date.now() - pump.lastActivityAtMs));
+					: Math.max(1, timeoutMs - (Date.now() - pump.lastActivityAtMs)));
 			timer = setTimeout(() => {
 				if (waitController.signal.aborted) return;
 				if (this.activeDialogDepth > 0) {
@@ -3353,9 +3436,38 @@ export class TurnCoordinator {
 					return;
 				}
 				const quietMs = Date.now() - pump.lastActivityAtMs;
-				if (quietMs < timeoutMs) {
+				if (!pausedForBackground && quietMs < timeoutMs) {
 					scheduleCheck();
 					return;
+				}
+				// Surface a recorded SQLite backend error (step_type=17) promptly even if
+				// a background task is still listed as running.
+				const recordedOutcome = inspectAntigravityTurnOutcome({
+					config: this.currentConfig,
+					sessionId: ledger.agySessionId,
+					startStepIdx: pump.turnStartStepIdx,
+					stopReason: "end_turn",
+				});
+				if (recordedOutcome !== undefined) {
+					timedOut = true;
+					waitController.abort(new PromptInactivityTimeoutError());
+					return;
+				}
+				// agy >= 1.5.20 keeps `session/prompt` open until `fullyIdle` (all non-daemon
+				// background commands, timers, subagents and working swarm workers have ended).
+				// Pause the inactivity watchdog while such work is running instead of cancelling it.
+				if (hasTurnBlockingBackgroundWork()) {
+					pausedForBackground = true;
+					pump.lastActivityAtMs = Date.now();
+					scheduleCheck(backgroundRecheckMs);
+					return;
+				}
+				if (pausedForBackground) {
+					pausedForBackground = false;
+					if (Date.now() - pump.lastActivityAtMs < timeoutMs) {
+						scheduleCheck();
+						return;
+					}
 				}
 				timedOut = true;
 				waitController.abort(new PromptInactivityTimeoutError());
@@ -3437,7 +3549,7 @@ export class TurnCoordinator {
 
 			let item: PumpQueueItem;
 			try {
-				item = await this.shiftPumpItemWithWatchdog(pump, signal);
+				item = await this.shiftPumpItemWithWatchdog(ledger, pump, signal);
 			} catch (error) {
 				if (error instanceof PromptInactivityTimeoutError && !signal?.aborted) {
 					const turnOutcome = inspectAntigravityTurnOutcome({
@@ -3632,7 +3744,7 @@ export class TurnCoordinator {
 						await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, { status: 499 });
 					}
 					ledger.announcedMirrorCallIds.clear();
-					ledger.activePump = undefined;
+					this.finishActivePump(ledger);
 					writer.fail("aborted", "Request aborted");
 					return;
 				}
@@ -3649,7 +3761,7 @@ export class TurnCoordinator {
 					});
 					this.dropDeferredSteer(ledger);
 					ledger.announcedMirrorCallIds.clear();
-					ledger.activePump = undefined;
+					this.finishActivePump(ledger);
 					writer.fail("error", refusalOutcome?.message ?? `${QUOTA_EXCEEDED_ERROR}.`);
 					return;
 				}
@@ -3658,7 +3770,7 @@ export class TurnCoordinator {
 					await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, { status: 403 });
 					this.dropDeferredSteer(ledger);
 					ledger.announcedMirrorCallIds.clear();
-					ledger.activePump = undefined;
+					this.finishActivePump(ledger);
 					writer.fail("error", pump.permissionDeclined);
 					return;
 				}
@@ -3676,7 +3788,7 @@ export class TurnCoordinator {
 						});
 						this.dropDeferredSteer(ledger);
 						ledger.announcedMirrorCallIds.clear();
-						ledger.activePump = undefined;
+						this.finishActivePump(ledger);
 						writer.fail("error", turnOutcome.message);
 						return;
 					}
@@ -3718,7 +3830,7 @@ export class TurnCoordinator {
 				}
 
 				ledger.announcedMirrorCallIds.clear();
-				ledger.activePump = undefined;
+				this.finishActivePump(ledger);
 
 				if (
 					item.response.stopReason === "max_turn_requests" &&
@@ -3760,7 +3872,7 @@ export class TurnCoordinator {
 				this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "ACP prompt error");
 				this.dropDeferredSteer(ledger);
 				ledger.announcedMirrorCallIds.clear();
-				ledger.activePump = undefined;
+				this.finishActivePump(ledger);
 				writer.fail(signal?.aborted ? "aborted" : "error", errMsg);
 				return;
 			}

@@ -61,6 +61,8 @@ export interface BackgroundTask {
 	/** agy's short label for the command (`toolSummary`), or the cron expression (`*\/5 * * * *`). */
 	summary?: string;
 	timerSeconds?: number;
+	/** True when started with `IsDaemon: true` (dev servers, standing crons); does not block `fullyIdle`. */
+	daemon?: boolean;
 	startedAtMs?: number;
 	finished?: {
 		outcome: TaskOutcome;
@@ -678,6 +680,11 @@ export function deriveAgyActivity(
 				taskDescription = description;
 				summary = commandCall?.args.toolSummary;
 			}
+			const daemonRaw =
+				kind === "command"
+					? commandCall?.args.IsDaemon
+					: (scheduleCall?.args.IsDaemon ?? fallbackCronCall?.args.IsDaemon);
+			const isDaemon = daemonRaw?.trim().toLowerCase() === "true";
 			const task: BackgroundTask = {
 				taskId,
 				stepIndex: step.index,
@@ -685,6 +692,7 @@ export function deriveAgyActivity(
 				description: taskDescription,
 				summary,
 				timerSeconds: kind === "timer" ? timerSeconds : undefined,
+				...(isDaemon ? { daemon: true } : {}),
 				startedAtMs: step.createdAtMs,
 			};
 			const end = endOf(taskId);

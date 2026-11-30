@@ -2056,3 +2056,329 @@ describe("BackgroundActivityController usage_update handling", () => {
 		}
 	});
 });
+
+describe("agy 1.5.20 in-turn autonomous card suppression and daemon/pending-work flags", () => {
+	it("marks IsDaemon tasks and distinguishes idle-release pending work from turn-blocking work", () => {
+		const line = (obj: Record<string, unknown>) => JSON.stringify(obj);
+		const parsed = deriveAgyActivity(
+			steps([
+				line({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "start" }),
+				line({
+					step_index: 1,
+					source: "MODEL",
+					type: "PLANNER_RESPONSE",
+					status: "DONE",
+					tool_calls: [
+						{ name: "run_command", args: { CommandLine: "\"npm run dev\"", IsDaemon: "true" } },
+						{ name: "run_command", args: { CommandLine: "\"npm test\"" } },
+						{ name: "schedule", args: { CronExpression: "\"*/5 * * * *\"", Prompt: "\"poll\"", IsDaemon: "true" } },
+					],
+				}),
+				line({ step_index: 2, source: "MODEL", type: "GENERIC", status: "RUNNING", content: `Tool is running as a background task with task id: ${CONV}/task-2\nTask Description: npm run dev\nTask logs are available at: file:///x` }),
+				line({ step_index: 3, source: "MODEL", type: "GENERIC", status: "RUNNING", content: `Tool is running as a background task with task id: ${CONV}/task-3\nTask Description: npm test\nTask logs are available at: file:///x` }),
+				line({ step_index: 4, source: "MODEL", type: "GENERIC", status: "RUNNING", content: `Tool is running as a background task with task id: ${CONV}/task-4\nTask Description: Cron: */5 * * * *, Prompt: poll\nTask logs are available at: file:///x` }),
+			]),
+			[],
+		);
+		assert.deepEqual(
+			parsed.tasks.map((t) => [t.taskId, t.kind, Boolean(t.daemon)]),
+			[
+				["task-2", "command", true],
+				["task-3", "command", false],
+				["task-4", "cron", true],
+			],
+		);
+	});
+
+	it("suppresses duplicate autonomous cards during active turns and late post-turn flushes while keeping genuine out-of-turn cards", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-in-turn-suppress-"));
+		const geminiDir = path.join(root, ".gemini");
+		const logsDir = path.join(geminiDir, "antigravity-cli", "brain", CONV, ".system_generated", "logs");
+		fs.mkdirSync(logsDir, { recursive: true });
+		const transcriptFile = path.join(logsDir, "transcript_full.jsonl");
+		const writeLines = (entries: Record<string, unknown>[], append = false) => {
+			const payload = `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+			if (append) fs.appendFileSync(transcriptFile, payload);
+			else fs.writeFileSync(transcriptFile, payload);
+		};
+
+		writeLines([
+			{ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-30T07:00:00Z", content: "run chain" },
+			{ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-30T07:00:01Z", tool_calls: [{ name: "run_command", args: { CommandLine: "\"bench 1\"" } }] },
+			{ step_index: 2, source: "MODEL", type: "GENERIC", status: "RUNNING", created_at: "2026-11-30T07:00:02Z", content: `Tool is running as a background task with task id: ${CONV}/task-2\nTask Description: bench 1\nTask logs are available at: file:///x` },
+			{ step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-30T07:00:03Z", content: "Waiting for bench 1." },
+		]);
+
+		let turnActive = true;
+		let lastTurnEndStep: number | undefined;
+		const ui = createControllerUiContext(root, "pi-suppress-test");
+		const appended: Array<{ customType: string; data: unknown }> = [];
+		const pi = {
+			appendEntry: (customType: string, data?: unknown) => {
+				appended.push({ customType, data });
+			},
+		};
+		const coordinator: BackgroundCoordinatorLike = {
+			config: { ...DEFAULT_BRIDGE_CONFIG, geminiDir },
+			getActiveContext: () => ui.ctx,
+			getTelemetrySnapshot: () => ({ agySessionId: CONV }),
+			isAgySessionAlive: () => true,
+			isAgyTurnActive: (id) => id === CONV && turnActive,
+			getLastAgyTurnEndStep: (id) => (id === CONV ? lastTurnEndStep : undefined),
+		};
+		const controller = new BackgroundActivityController(pi, coordinator);
+
+		try {
+			controller.sync();
+			assert.equal(controller.hasTurnBlockingWork(CONV), true, "active non-daemon background task blocks turn end");
+
+			// Mid-turn wakeup (task-2 finishes while session/prompt stays open): streamed live by agy 1.5.20,
+			// so controller must NOT emit a duplicate autonomous card.
+			writeLines(
+				[
+					{ step_index: 4, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", created_at: "2026-11-30T07:05:00Z", content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T07:05:00Z sender=${CONV}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id "${CONV}/task-2" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>` },
+					{ step_index: 5, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-30T07:05:05Z", tool_calls: [{ name: "run_command", args: { CommandLine: "\"bench 2\"" } }] },
+					{ step_index: 6, source: "MODEL", type: "GENERIC", status: "RUNNING", created_at: "2026-11-30T07:05:06Z", content: `Tool is running as a background task with task id: ${CONV}/task-6\nTask Description: bench 2\nTask logs are available at: file:///x` },
+					{ step_index: 7, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-30T07:05:07Z", content: "Bench 1 done, running bench 2." },
+				],
+				true,
+			);
+			// Trigger immediate poll via watcher sync/out-of-turn path isn't active during turn, so check hasTurnBlockingWork
+			// and let poll run by verifying via a direct watcher or controller.noteTurnEnded path below.
+			assert.equal(controller.hasTurnBlockingWork(CONV), true, "task-6 is still running");
+
+			// Final wakeup starts inside the active turn (step 8 written before prompt_done), then turn ends
+			// BEFORE step 9 flushes to transcript_full.jsonl.
+			writeLines(
+				[
+					{ step_index: 8, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", created_at: "2026-11-30T07:25:00Z", content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T07:25:00Z sender=${CONV}/task-6 priority=MESSAGE_PRIORITY_HIGH content=Task id "${CONV}/task-6" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>` },
+				],
+				true,
+			);
+			assert.equal(
+				controller.hasTurnBlockingWork(CONV),
+				false,
+				"once task-6 finished, running turn alone must not mask a genuine stall",
+			);
+
+			// Pi turn ends now (simulating prompt_done); noteTurnEnded marks step 4 and step 8 covered.
+			turnActive = false;
+			lastTurnEndStep = 9;
+			controller.noteTurnEnded(CONV);
+
+			// Late flush of step 9 after prompt_done must NOT emit a duplicate card.
+			writeLines(
+				[
+					{ step_index: 9, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-30T07:25:02Z", content: "All benchmarks finished." },
+				],
+				true,
+			);
+			// Force an immediate poll via an out-of-turn live+usage_update sequence or sync check; instead use onOutOfTurnUpdate
+			// only for the genuine subsequent out-of-turn turn (step 10-11).
+			writeLines(
+				[
+					{ step_index: 10, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", created_at: "2026-11-30T07:30:00Z", content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T07:30:00Z sender=${CONV}/task-99 priority=MESSAGE_PRIORITY_HIGH content=Daemon cron tick.\n</SYSTEM_MESSAGE>` },
+					{ step_index: 11, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-30T07:30:02Z", content: "Genuine out-of-turn update." },
+				],
+				true,
+			);
+			controller.onOutOfTurnUpdate(CONV, {
+				sessionUpdate: "agent_message_chunk",
+				content: { type: "text", text: "Genuine out-of-turn update." },
+			});
+			controller.onOutOfTurnUpdate(CONV, { sessionUpdate: "usage_update", used: 4000, size: 100000 });
+
+			assert.equal(appended.length, 1, "only the genuine post-turn autonomous wakeup should emit a card");
+			assert.equal(appended[0].customType, AUTONOMOUS_ENTRY_TYPE);
+			assert.ok(isAutonomousEntryData(appended[0].data));
+			assert.equal(appended[0].data.startStep, 10);
+			assert.equal(appended[0].data.text, "Genuine out-of-turn update.");
+		} finally {
+			controller.stop();
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("hides runningTurn and suppresses onTurnFinished while isTurnActive is true, and deduplicates parked swarm workers from subagents in hasPendingWork", () => {
+		const brain = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-watcher-turn-active-"));
+		const parentDir = path.join(brain, CONV, ".system_generated");
+		const workerId = "aaaa2222-2222-2222-2222-222222222222";
+		const standaloneSubId = "bbbb3333-3333-3333-3333-333333333333";
+		fs.mkdirSync(path.join(parentDir, "logs"), { recursive: true });
+		fs.mkdirSync(path.join(parentDir, "swarm"), { recursive: true });
+		fs.mkdirSync(path.join(parentDir, "subagents"), { recursive: true });
+		fs.mkdirSync(path.join(brain, workerId, ".system_generated", "logs"), { recursive: true });
+		fs.mkdirSync(path.join(brain, standaloneSubId, ".system_generated", "logs"), { recursive: true });
+
+		const transcriptFile = path.join(parentDir, "logs", "transcript_full.jsonl");
+		const writeTranscript = (entries: Record<string, unknown>[], append = false) => {
+			const payload = `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+			if (append) fs.appendFileSync(transcriptFile, payload);
+			else fs.writeFileSync(transcriptFile, payload);
+		};
+
+		try {
+			// Initial user prompt starts a non-daemon task-2 and then receives a SYSTEM_MESSAGE wakeup while turnActive is true.
+			writeTranscript([
+				{ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-30T08:00:00Z", content: "go" },
+				{ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-30T08:00:01Z", tool_calls: [{ name: "run_command", args: { CommandLine: "\"sleep 30\"" } }] },
+				{ step_index: 2, source: "MODEL", type: "GENERIC", status: "RUNNING", created_at: "2026-11-30T08:00:02Z", content: `Tool is running as a background task with task id: ${CONV}/task-2\nTask Description: sleep 30\nTask logs are available at: file:///x` },
+				{ step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-30T08:00:03Z", content: "Waiting." },
+			]);
+
+			let turnActive = true;
+			const snapshots: ActivitySnapshot[] = [];
+			const emitted: AutonomousTurn[] = [];
+			const watcher = new AgyActivityWatcher({
+				agySessionId: CONV,
+				systemDir: parentDir,
+				isAlive: () => true,
+				isTurnActive: () => turnActive,
+				onSnapshot: (snapshot) => snapshots.push(snapshot),
+				onTurnFinished: (turn) => emitted.push(turn),
+				now: () => Date.parse("2026-11-30T08:00:10Z"),
+			});
+
+			watcher.poll();
+			assert.equal(snapshots.at(-1)?.tasks.length, 1, "active background task is still shown during Pi turn");
+			assert.equal(snapshots.at(-1)?.runningTurn, undefined);
+
+			// Task finishes and agy begins processing the wakeup while the Pi turn is still active.
+			writeTranscript(
+				[
+					{ step_index: 4, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", created_at: "2026-11-30T08:00:05Z", content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T08:00:05Z sender=${CONV}/task-2 priority=HIGH content=Task id "${CONV}/task-2" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>` },
+				],
+				true,
+			);
+			watcher.poll();
+			assert.equal(
+				snapshots.at(-1)?.runningTurn,
+				undefined,
+				"runningTurn is hidden while Pi turn owns session/prompt",
+			);
+
+			// Wakeup finishes inside the Pi turn -> must NOT call onTurnFinished, and stays suppressed after turn ends.
+			writeTranscript(
+				[
+					{ step_index: 5, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-30T08:00:07Z", content: "Task done." },
+				],
+				true,
+			);
+			watcher.poll();
+			assert.deepEqual(emitted, [], "in-turn wakeup does not emit an autonomous card");
+
+			turnActive = false;
+			watcher.poll();
+			assert.deepEqual(emitted, [], "already-suppressed in-turn wakeup is not replayed when turn ends");
+
+			// Now verify swarm-vs-subagent deduplication in hasPendingWork:
+			// A parked swarm worker ALSO appears in subagents/*.json and calls swarm_wait (which looks "working" to deriveSubagentStatus).
+			fs.writeFileSync(
+				path.join(parentDir, "swarm", "members.json"),
+				JSON.stringify({
+					members: {
+						coordinator: { conversation_id: CONV, role: "coordinator", wake_mode: "mentions" },
+						scout: { conversation_id: workerId, role: "worker", desired_state: "ALIVE", wake_mode: "mentions" },
+					},
+				}),
+			);
+			fs.writeFileSync(
+				path.join(parentDir, "subagents", `${workerId}.json`),
+				JSON.stringify({
+					conversationId: workerId,
+					subagentDescriptor: { typeName: "swarm_worker", role: "scout" },
+					state: "SUBAGENT_STATE_ALIVE",
+					spawnStepIndex: 1,
+				}),
+			);
+			fs.writeFileSync(
+				path.join(brain, workerId, ".system_generated", "logs", "transcript_full.jsonl"),
+				`${JSON.stringify({
+					step_index: 0,
+					source: "MODEL",
+					type: "PLANNER_RESPONSE",
+					status: "DONE",
+					created_at: "2026-11-30T08:00:08Z",
+					tool_calls: [{ name: "swarm_wait", args: { since: "1" } }],
+				})}\n`,
+			);
+
+			assert.equal(
+				watcher.hasPendingWork(),
+				true,
+				"idle release still sees parked swarm worker as pending work",
+			);
+			assert.equal(
+				watcher.hasPendingWork({
+					includeDaemons: false,
+					includeParkedSwarm: false,
+					includeRunningTurns: false,
+				}),
+				false,
+				"parked swarm worker deduplicated from subagents must not pause the inactivity watchdog",
+			);
+
+			// Switching the swarm worker to working makes it turn-blocking.
+			fs.writeFileSync(
+				path.join(parentDir, "swarm", "members.json"),
+				JSON.stringify({
+					members: {
+						coordinator: { conversation_id: CONV, role: "coordinator", wake_mode: "mentions" },
+						scout: { conversation_id: workerId, role: "worker", desired_state: "ALIVE", wake_mode: "working" },
+					},
+				}),
+			);
+			assert.equal(
+				watcher.hasPendingWork({
+					includeDaemons: false,
+					includeParkedSwarm: false,
+					includeRunningTurns: false,
+				}),
+				true,
+				"working swarm worker pauses the inactivity watchdog",
+			);
+
+			// Park the swarm worker again and add a genuine working standalone subagent -> turn-blocking.
+			fs.writeFileSync(
+				path.join(parentDir, "swarm", "members.json"),
+				JSON.stringify({
+					members: {
+						coordinator: { conversation_id: CONV, role: "coordinator", wake_mode: "mentions" },
+						scout: { conversation_id: workerId, role: "worker", desired_state: "ALIVE", wake_mode: "mentions" },
+					},
+				}),
+			);
+			fs.writeFileSync(
+				path.join(parentDir, "subagents", `${standaloneSubId}.json`),
+				JSON.stringify({
+					conversationId: standaloneSubId,
+					subagentDescriptor: { typeName: "self", role: "Auditor" },
+					state: "SUBAGENT_STATE_ALIVE",
+					spawnStepIndex: 1,
+				}),
+			);
+			fs.writeFileSync(
+				path.join(brain, standaloneSubId, ".system_generated", "logs", "transcript_full.jsonl"),
+				`${JSON.stringify({
+					step_index: 0,
+					source: "MODEL",
+					type: "PLANNER_RESPONSE",
+					status: "DONE",
+					created_at: "2026-11-30T08:00:09Z",
+					tool_calls: [{ name: "read_file", args: { Path: "\"README.md\"" } }],
+				})}\n`,
+			);
+			assert.equal(
+				watcher.hasPendingWork({
+					includeDaemons: false,
+					includeParkedSwarm: false,
+					includeRunningTurns: false,
+				}),
+				true,
+				"genuine working standalone subagent pauses the inactivity watchdog",
+			);
+		} finally {
+			fs.rmSync(brain, { recursive: true, force: true });
+		}
+	});
+});

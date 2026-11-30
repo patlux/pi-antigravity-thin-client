@@ -8,18 +8,27 @@
  * anchor (`session/resume`), as after a Pi restart.
  */
 import * as path from "node:path";
-import { AgyActivityWatcher } from "../background/activity-watcher.ts";
+import { AgyActivityWatcher, type PendingWorkOptions } from "../background/activity-watcher.ts";
 import { type BridgeConfig, resolveAgyAppDataDir } from "../config.ts";
 
 /** How often the idle check runs. */
 export const IDLE_RELEASE_SWEEP_MS = 60_000;
 
+export interface AgyPendingWorkCheckOptions extends PendingWorkOptions {
+	/** Fallback value when reading `.system_generated/` throws (default `true`, safe for idle release). */
+	onReadError?: boolean;
+}
+
 /**
  * True while agy still works in this conversation without a prompt from Pi: an unfinished
  * background command, timer or cron task, a turn it takes on its own, or a working subagent or
- * swarm member. Stopping the process would end that work. Read errors count as work.
+ * swarm member. Stopping the process would end that work. Read errors default to `true`.
  */
-export function agyHasPendingWork(config: BridgeConfig, agySessionId: string): boolean {
+export function agyHasPendingWork(
+	config: BridgeConfig,
+	agySessionId: string,
+	options: AgyPendingWorkCheckOptions = {},
+): boolean {
 	try {
 		const watcher = new AgyActivityWatcher({
 			agySessionId,
@@ -28,15 +37,9 @@ export function agyHasPendingWork(config: BridgeConfig, agySessionId: string): b
 			onSnapshot: () => {},
 			onTurnFinished: () => {},
 		});
-		const activity = watcher.refresh();
-		if (activity.tasks.some((task) => !task.finished)) return true;
-		if (activity.turns.some((turn) => turn.state === "running")) return true;
-		if (watcher.subagents().some((status) => status.state === "working")) return true;
-		return watcher
-			.swarmMembers()
-			.some((member) => member.state === "working" || member.state === "parked");
+		return watcher.hasPendingWork(options);
 	} catch {
-		return true;
+		return options.onReadError ?? true;
 	}
 }
 

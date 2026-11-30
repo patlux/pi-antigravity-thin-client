@@ -241,6 +241,48 @@ function writeErrorStep(sessionId, idx, payloadText) {
   db.close();
 }
 
+function appendTranscriptSteps(sessionId, entries) {
+  const logsDir = path.join(mockRoot, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs");
+  fs.mkdirSync(logsDir, { recursive: true });
+  const file = path.join(logsDir, "transcript.jsonl");
+  fs.appendFileSync(file, entries.map((e) => JSON.stringify(e)).join("\\n") + "\\n");
+}
+
+function writeSwarmFixture(sessionId, workerId, wakeMode) {
+  const sysDir = path.join(mockRoot, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated");
+  fs.mkdirSync(path.join(sysDir, "swarm"), { recursive: true });
+  fs.mkdirSync(path.join(sysDir, "subagents"), { recursive: true });
+  fs.writeFileSync(
+    path.join(sysDir, "subagents", workerId + ".json"),
+    JSON.stringify({
+      conversationId: workerId,
+      subagentDescriptor: { typeName: "self", role: "Swarm Worker (builder)" },
+      state: "SUBAGENT_STATE_ALIVE",
+    }),
+  );
+  fs.writeFileSync(
+    path.join(sysDir, "swarm", "members.json"),
+    JSON.stringify({
+      members: {
+        coordinator: { conversation_id: sessionId, role: "coordinator", wake_mode: "mentions" },
+        builder: { conversation_id: workerId, role: "worker", wake_mode: wakeMode },
+      },
+    }),
+  );
+  const childLogs = path.join(mockRoot, ".gemini", "antigravity-cli", "brain", workerId, ".system_generated", "logs");
+  fs.mkdirSync(childLogs, { recursive: true });
+  fs.writeFileSync(
+    path.join(childLogs, "transcript.jsonl"),
+    JSON.stringify({
+      step_index: 0,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      tool_calls: [{ name: wakeMode === "working" ? "run_command" : "swarm_wait", args: {} }],
+    }) + "\\n",
+  );
+}
+
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", async (line) => {
   if (!line.trim()) return;
@@ -436,6 +478,132 @@ rl.on("line", async (line) => {
     if (text === "SILENT_STALL_WITH_SQLITE_ERROR") {
       if (sess) sess.inFlightPromptId = msg.id;
       writeErrorStep(sessionId, 5, "Error 403, Message: SUBSCRIPTION_REQUIRED, Status: PERMISSION_DENIED");
+      return;
+    }
+
+    if (text === "BACKGROUND_TASK_HOLD_THEN_COMPLETE") {
+      if (sess) sess.inFlightPromptId = msg.id;
+      appendTranscriptSteps(sessionId, [
+        { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: text },
+        { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "run_command", args: { CommandLine: '"long bench"' } }] },
+        { step_index: 2, source: "MODEL", type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: " + sessionId + "/task-2\\nTask Description: long bench\\nTask logs are available at: file:///x" },
+        { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: "Waiting for long bench." },
+      ]);
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Waiting for long bench." } } },
+      });
+      const finishTimer = setTimeout(() => {
+        if (sess?.inFlightPromptId !== msg.id) return;
+        appendTranscriptSteps(sessionId, [
+          { step_index: 4, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", content: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-30T07:30:00Z sender=' + sessionId + '/task-2 priority=HIGH content=Task id "' + sessionId + '/task-2" finished with result:\\nCommand exited with code 0.\\n</SYSTEM_MESSAGE>' },
+          { step_index: 5, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: "Bench finished cleanly." },
+        ]);
+        sess.inFlightPromptId = undefined;
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: " Bench finished cleanly." } } },
+        });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }, 260);
+      sess?.timers.push(finishTimer);
+      return;
+    }
+
+    if (text === "BACKGROUND_TIMER_HOLD_THEN_COMPLETE") {
+      if (sess) sess.inFlightPromptId = msg.id;
+      appendTranscriptSteps(sessionId, [
+        { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: text },
+        { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "schedule", args: { DurationSeconds: "1320", Prompt: '"check run"' } }] },
+        { step_index: 2, source: "MODEL", type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: " + sessionId + "/task-2\\nTask Description: Timer: 22m, Prompt: check run\\nTask logs are available at: file:///x" },
+        { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: "Timer set for 22m." },
+      ]);
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Timer set for 22m." } } },
+      });
+      const finishTimer = setTimeout(() => {
+        if (sess?.inFlightPromptId !== msg.id) return;
+        appendTranscriptSteps(sessionId, [
+          { step_index: 4, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", content: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-30T07:52:00Z sender=' + sessionId + '/task-2 priority=HIGH content=check run\\n</SYSTEM_MESSAGE>' },
+          { step_index: 5, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: "Timer expired and checked." },
+        ]);
+        sess.inFlightPromptId = undefined;
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: " Timer expired and checked." } } },
+        });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }, 260);
+      sess?.timers.push(finishTimer);
+      return;
+    }
+
+    if (text === "BACKGROUND_TASK_ENDS_THEN_STALLS") {
+      if (sess) sess.inFlightPromptId = msg.id;
+      appendTranscriptSteps(sessionId, [
+        { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: text },
+        { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "run_command", args: { CommandLine: '"short bg"' } }] },
+        { step_index: 2, source: "MODEL", type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: " + sessionId + "/task-2\\nTask Description: short bg\\nTask logs are available at: file:///x" },
+        { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: "Waiting." },
+      ]);
+      const finishTaskTimer = setTimeout(() => {
+        if (sess?.inFlightPromptId !== msg.id) return;
+        // Task finishes and delivers SYSTEM_MESSAGE, then agy genuinely stalls without responding.
+        appendTranscriptSteps(sessionId, [
+          { step_index: 4, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", content: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-30T07:30:00Z sender=' + sessionId + '/task-2 priority=HIGH content=Task id "' + sessionId + '/task-2" finished with result:\\nCommand exited with code 0.\\n</SYSTEM_MESSAGE>' },
+        ]);
+      }, 150);
+      sess?.timers.push(finishTaskTimer);
+      return;
+    }
+
+    if (text === "BACKGROUND_TASK_WITH_SQLITE_ERROR") {
+      if (sess) sess.inFlightPromptId = msg.id;
+      appendTranscriptSteps(sessionId, [
+        { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: text },
+        { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "run_command", args: { CommandLine: '"bg job"' } }] },
+        { step_index: 2, source: "MODEL", type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: " + sessionId + "/task-2\\nTask Description: bg job\\nTask logs are available at: file:///x" },
+      ]);
+      writeErrorStep(sessionId, 5, "Error 403, Message: SUBSCRIPTION_REQUIRED, Status: PERMISSION_DENIED");
+      return;
+    }
+
+    if (text === "DAEMON_TASK_STALL") {
+      if (sess) sess.inFlightPromptId = msg.id;
+      appendTranscriptSteps(sessionId, [
+        { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: text },
+        { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "run_command", args: { CommandLine: '"npm run dev"', IsDaemon: "true" } }] },
+        { step_index: 2, source: "MODEL", type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: " + sessionId + "/task-2\\nTask Description: npm run dev\\nTask logs are available at: file:///x" },
+        { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: "Daemon started." },
+      ]);
+      return;
+    }
+
+    if (text === "SWARM_WORKING_HOLD_THEN_COMPLETE") {
+      if (sess) sess.inFlightPromptId = msg.id;
+      writeSwarmFixture(sessionId, "worker-" + sessionId, "working");
+      const finishTimer = setTimeout(() => {
+        if (sess?.inFlightPromptId !== msg.id) return;
+        sess.inFlightPromptId = undefined;
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Swarm worker finished." } } },
+        });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }, 260);
+      sess?.timers.push(finishTimer);
+      return;
+    }
+
+    if (text === "SWARM_PARKED_STALL") {
+      if (sess) sess.inFlightPromptId = msg.id;
+      writeSwarmFixture(sessionId, "parked-" + sessionId, "mentions");
       return;
     }
 
@@ -1388,6 +1556,158 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 				})
 				.result();
 			assert.equal(rKeepAlive.stopReason, "stop", rKeepAlive.errorMessage);
+		} finally {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("pauses inactivity watchdog while agy waits on background commands, timers, or working swarm workers, and resumes timeout once work ends or errors", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-watchdog-bg-"));
+		const { binPath, logPath } = writeScenarioMockAgy(tmpRoot);
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "agy-tools",
+			agyBin: binPath,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		};
+		const broker = new AgyTurnMirrorBroker();
+		const coord = new TurnCoordinator(createStubPiApi(), new AcpProcessManager(), broker, cfg);
+		coord.setPromptInactivityTimeoutMs(90);
+		coord.setActiveContext(interactiveContext(tmpRoot));
+		const tools = createAgyMirrorToolDefinitions(broker).map((t) => ({
+			name: t.name,
+			description: t.description,
+			parameters: t.parameters,
+		}));
+
+		try {
+			// 1. Background command running > 2.5x watchdog timeout finishes cleanly without session/cancel.
+			const uBgCmd: UserMessage = { role: "user", content: "BACKGROUND_TASK_HOLD_THEN_COMPLETE", timestamp: 1 };
+			typedByHuman(coord.humanPromptGate, uBgCmd);
+			const rBgCmd = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uBgCmd], tools }), {
+					sessionId: "pi-wd-bg-cmd",
+				})
+				.result();
+			assert.equal(rBgCmd.stopReason, "stop", rBgCmd.errorMessage);
+			assert.equal(
+				readRecordedCalls(logPath).some(
+					(c) => c.method === "session/cancel" && c.params?.sessionId === rBgCmd.responseId,
+				),
+				false,
+				"watchdog must not cancel a turn waiting on an active background command",
+			);
+
+			// 2. Background schedule timer (e.g. 22m timer) running > 2.5x timeout finishes cleanly.
+			const uBgTimer: UserMessage = { role: "user", content: "BACKGROUND_TIMER_HOLD_THEN_COMPLETE", timestamp: 2 };
+			typedByHuman(coord.humanPromptGate, uBgTimer);
+			const rBgTimer = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uBgTimer], tools }), {
+					sessionId: "pi-wd-bg-timer",
+				})
+				.result();
+			assert.equal(rBgTimer.stopReason, "stop", rBgTimer.errorMessage);
+			assert.equal(
+				readRecordedCalls(logPath).some(
+					(c) => c.method === "session/cancel" && c.params?.sessionId === rBgTimer.responseId,
+				),
+				false,
+				"watchdog must not cancel a turn waiting on an active timer",
+			);
+
+			// 3. Background task finishes, then agy genuinely stalls: watchdog resumes and cancels after task completion.
+			const uPostStall: UserMessage = { role: "user", content: "BACKGROUND_TASK_ENDS_THEN_STALLS", timestamp: 3 };
+			typedByHuman(coord.humanPromptGate, uPostStall);
+			const postStallStart = Date.now();
+			const rPostStall = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uPostStall], tools }), {
+					sessionId: "pi-wd-bg-post-stall",
+				})
+				.result();
+			const postStallElapsedMs = Date.now() - postStallStart;
+			assert.equal(rPostStall.stopReason, "error");
+			assert.match(rPostStall.errorMessage ?? "", /inactivity/i);
+			assert.ok(
+				postStallElapsedMs >= 190,
+				`expected watchdog to pause while task ran (~150ms) and fire after resuming, got ${postStallElapsedMs}ms`,
+			);
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			assert.ok(
+				readRecordedCalls(logPath).some(
+					(c) => c.method === "session/cancel" && c.params?.sessionId === rPostStall.responseId,
+				),
+				"watchdog must cancel when agy stalls after background work completes",
+			);
+
+			// 4. SQLite step_type=17 error still surfaces promptly even when a background task is listed as running.
+			const uBgSqlErr: UserMessage = { role: "user", content: "BACKGROUND_TASK_WITH_SQLITE_ERROR", timestamp: 4 };
+			typedByHuman(coord.humanPromptGate, uBgSqlErr);
+			const rBgSqlErr = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uBgSqlErr], tools }), {
+					sessionId: "pi-wd-bg-sql",
+				})
+				.result();
+			assert.equal(rBgSqlErr.stopReason, "error");
+			assert.match(rBgSqlErr.errorMessage ?? "", /\/agy login/);
+
+			// 5. IsDaemon: true tasks do NOT block fullyIdle, so a silent stall still triggers the watchdog.
+			const uDaemon: UserMessage = { role: "user", content: "DAEMON_TASK_STALL", timestamp: 5 };
+			typedByHuman(coord.humanPromptGate, uDaemon);
+			const rDaemon = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uDaemon], tools }), {
+					sessionId: "pi-wd-daemon",
+				})
+				.result();
+			assert.equal(rDaemon.stopReason, "error");
+			assert.match(rDaemon.errorMessage ?? "", /inactivity/i);
+
+			// 6. Working swarm worker pauses watchdog until completion, whereas a parked swarm worker does not blind it.
+			const uSwarmWork: UserMessage = { role: "user", content: "SWARM_WORKING_HOLD_THEN_COMPLETE", timestamp: 6 };
+			typedByHuman(coord.humanPromptGate, uSwarmWork);
+			const rSwarmWork = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uSwarmWork], tools }), {
+					sessionId: "pi-wd-swarm-work",
+				})
+				.result();
+			assert.equal(rSwarmWork.stopReason, "stop", rSwarmWork.errorMessage);
+
+			const uSwarmParked: UserMessage = { role: "user", content: "SWARM_PARKED_STALL", timestamp: 7 };
+			typedByHuman(coord.humanPromptGate, uSwarmParked);
+			const rSwarmParked = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uSwarmParked], tools }), {
+					sessionId: "pi-wd-swarm-parked",
+				})
+				.result();
+			assert.equal(rSwarmParked.stopReason, "error");
+			assert.match(rSwarmParked.errorMessage ?? "", /inactivity/i);
+
+			// 7. Custom incremental checker hook (wired to BackgroundActivityController in production) is consulted.
+			const checkedIds: string[] = [];
+			const endedIds: string[] = [];
+			let checkerBusy = true;
+			coord.setTurnBlockingWorkChecker((agySessionId) => {
+				checkedIds.push(agySessionId);
+				return checkerBusy;
+			});
+			coord.setTurnEndedListener((agySessionId) => {
+				endedIds.push(agySessionId);
+			});
+			const uHook: UserMessage = { role: "user", content: "SILENT_STALL", timestamp: 8 };
+			typedByHuman(coord.humanPromptGate, uHook);
+			const releaseTimer = setTimeout(() => {
+				checkerBusy = false;
+			}, 140);
+			const rHook = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uHook], tools }), {
+					sessionId: "pi-wd-hook",
+				})
+				.result();
+			clearTimeout(releaseTimer);
+			assert.equal(rHook.stopReason, "error");
+			assert.match(rHook.errorMessage ?? "", /inactivity/i);
+			assert.ok(checkedIds.length >= 2, `expected incremental checker to be consulted repeatedly, got ${checkedIds.length}`);
+			assert.ok(endedIds.includes(rHook.responseId ?? ""), "turnEndedListener must fire when active pump finishes");
 		} finally {
 			await coord.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
