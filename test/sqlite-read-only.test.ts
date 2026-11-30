@@ -128,7 +128,9 @@ describe("read-only SQLite access on WAL databases", () => {
 
 	it("opens a cleanly closed WAL database with special characters without creating sidecars", async () => {
 		await withTempWorkspace(({ dir }) => {
-			const dbPath = path.join(dir, "conv #1 with spaces?.db");
+			// "#", "%" and spaces need escaping in the file URI everywhere; Windows allows no "?" in a file name.
+			const questionMark = process.platform === "win32" ? "" : "?";
+			const dbPath = path.join(dir, `conv #1 with 100% spaces${questionMark}.db`);
 			createConversationDb(dbPath, { wal: true });
 			assert.match(toImmutableReadOnlySqliteUri(dbPath), /\?mode=ro&immutable=1$/);
 

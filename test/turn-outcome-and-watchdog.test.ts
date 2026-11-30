@@ -226,6 +226,9 @@ function writeErrorStep(sessionId, idx, payloadText) {
   const convDir = path.join(mockRoot, ".gemini", "antigravity-cli", "conversations");
   fs.mkdirSync(convDir, { recursive: true });
   const db = new DatabaseSync(path.join(convDir, sessionId + ".db"));
+  // The coordinator reads this file while the turn runs. Without a busy timeout a write that
+  // meets such a read fails at once with "database is locked" and ends this stand-in.
+  db.exec("PRAGMA busy_timeout = 5000");
   db.exec(\`
     CREATE TABLE IF NOT EXISTS steps (
       idx integer PRIMARY KEY,
