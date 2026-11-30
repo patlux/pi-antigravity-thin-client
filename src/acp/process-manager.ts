@@ -6,7 +6,12 @@ import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import type { BridgeConfig } from "../config.ts";
 import { resolveEffectiveFlags } from "../config.ts";
-import { buildAgySpawnSpec, type ResolvedBinary, resolveAgyBinary } from "./binary-resolver.ts";
+import {
+	buildAgySpawnSpec,
+	describeMissingAgyBinary,
+	type ResolvedBinary,
+	resolveAgyBinary,
+} from "./binary-resolver.ts";
 import {
 	type AcpElicitationCreateParams,
 	type AcpElicitationCreateResult,
@@ -996,14 +1001,10 @@ export class AcpProcessManager {
 	}
 
 	resolveBinary(config: BridgeConfig): ResolvedBinary {
-		const binary = resolveAgyBinary({
-			configuredBin: config.agyBin,
-			geminiDir: config.geminiDir,
-		});
+		const binaryOptions = { configuredBin: config.agyBin, geminiDir: config.geminiDir };
+		const binary = resolveAgyBinary(binaryOptions);
 		if (!binary) {
-			throw new Error(
-				"Antigravity CLI (agy) not found. Install agy and put it on PATH, or set PI_AGY_BIN.",
-			);
+			throw new Error(describeMissingAgyBinary(binaryOptions));
 		}
 		return binary;
 	}

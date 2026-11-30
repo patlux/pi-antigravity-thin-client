@@ -51,8 +51,8 @@ function withTempAgentDir<T>(fn: (dir: string) => T): T {
 
 /**
  * Writes a stand-in for `agy` that only records its start and exits. A missing
- * configured binary is not enough: the resolver then falls back to the real `agy`
- * on PATH, and a test prompt must never reach Antigravity.
+ * configured binary would fail before any start (test/agy-binary-resolver.test.ts);
+ * the stand-in proves that a refusal comes before agy starts at all.
  */
 function writeRecordingAgy(dir: string): { bin: string; marker: string } {
 	const marker = path.join(dir, "agy-started");

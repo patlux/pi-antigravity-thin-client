@@ -77,9 +77,26 @@ export interface ResolveBinaryOptions {
 	homeDir?: string;
 }
 
+/** Fork: the `agy` path set by the user (`agyBin` in `antigravity.json`, or `PI_AGY_BIN`), if any. */
+export function configuredAgyBinaryPath(options: ResolveBinaryOptions = {}): string | undefined {
+	const env = options.env ?? process.env;
+	return options.configuredBin?.trim() || env.PI_AGY_BIN?.trim() || undefined;
+}
+
+/** Fork: error text for a missing `agy`; names the configured path when that path is what failed. */
+export function describeMissingAgyBinary(options: ResolveBinaryOptions = {}): string {
+	const configured = configuredAgyBinaryPath(options);
+	if (configured) {
+		return `Antigravity CLI (agy) not found at the configured path ${configured} (agyBin in antigravity.json or PI_AGY_BIN). Correct the path, or remove the setting to use the agy on PATH.`;
+	}
+	return "Antigravity CLI (agy) not found. Install agy and put it on PATH, or set PI_AGY_BIN.";
+}
+
 /**
  * 跨平台定位 `agy` 可执行文件。
  * 查找顺序：配置/环境变量显式路径 -> 系统 PATH -> 平台标准安装位置。
+ * Fork: a configured path that is no executable file gives `undefined`; the search never
+ * falls back to another `agy` then (a mistyped stub path must not start the real one).
  */
 export function resolveAgyBinary(options: ResolveBinaryOptions = {}): ResolvedBinary | undefined {
 	const env = options.env ?? process.env;
@@ -118,10 +135,9 @@ export function resolveAgyBinary(options: ResolveBinaryOptions = {}): ResolvedBi
 	};
 
 	// 1. 显式配置或环境变量
-	const explicit = options.configuredBin?.trim() || env.PI_AGY_BIN?.trim();
+	const explicit = configuredAgyBinaryPath(options);
 	if (explicit) {
-		const hit = checkCandidate(explicit, "config");
-		if (hit) return hit;
+		return checkCandidate(explicit, "config");
 	}
 
 	// 2. 系统 PATH 检索（兼容 Windows 大小写环境变量 Path / PATH）

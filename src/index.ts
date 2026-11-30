@@ -13,7 +13,11 @@ import {
 	type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Markdown } from "@earendil-works/pi-tui";
-import { buildAgySpawnSpec, resolveAgyBinary } from "./acp/binary-resolver.ts";
+import {
+	buildAgySpawnSpec,
+	describeMissingAgyBinary,
+	resolveAgyBinary,
+} from "./acp/binary-resolver.ts";
 import { BackgroundActivityController } from "./background/background-controller.ts";
 import { AcpProcessManager } from "./acp/process-manager.ts";
 import {
@@ -152,12 +156,13 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 				callbacks.onProgress?.(
 					"The official agy CLI manages the sign-in locally; this extension never reads or stores OAuth tokens.",
 				);
-				const bin = resolveAgyBinary({
+				const binOptions = {
 					configuredBin: coordinator.config.agyBin,
 					geminiDir: coordinator.config.geminiDir,
-				});
+				};
+				const bin = resolveAgyBinary(binOptions);
 				if (!bin) {
-					throw new Error("agy not found on this machine. Install the Antigravity CLI first.");
+					throw new Error(describeMissingAgyBinary(binOptions));
 				}
 
 				// 先探测当前本机 agy 是否已处于有效登录态

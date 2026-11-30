@@ -14,7 +14,13 @@ import type {
 	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
-import { buildAgySpawnSpec, probeAgyVersion, resolveAgyBinary } from "../acp/binary-resolver.ts";
+import {
+	buildAgySpawnSpec,
+	configuredAgyBinaryPath,
+	describeMissingAgyBinary,
+	probeAgyVersion,
+	resolveAgyBinary,
+} from "../acp/binary-resolver.ts";
 import { type AcpProcessManager, AcpRpcError } from "../acp/process-manager.ts";
 import type {
 	AcpSessionListResult,
@@ -345,11 +351,14 @@ async function handleStatusSubcommand(
 ): Promise<void> {
 	const cfg = coordinator.config;
 	const telemetry = coordinator.getTelemetrySnapshot();
-	const bin = resolveAgyBinary({ configuredBin: cfg.agyBin, geminiDir: cfg.geminiDir });
+	const binOptions = { configuredBin: cfg.agyBin, geminiDir: cfg.geminiDir };
+	const bin = resolveAgyBinary(binOptions);
 	const ver = bin ? probeAgyVersion(bin) : undefined;
+	const configuredBin = configuredAgyBinaryPath(binOptions);
+	const missingBin = configuredBin ? `not found at the configured path ${configuredBin}` : "not found";
 
 	const lines = [
-		`Antigravity CLI: ${bin ? `${bin.binPath}${ver ? ` (v${ver})` : ""}` : "not found"}`,
+		`Antigravity CLI: ${bin ? `${bin.binPath}${ver ? ` (v${ver})` : ""}` : missingBin}`,
 		...(isAgyVersionOlderThan(ver)
 			? ["Note: agy 1.5.1 or newer is recommended for full model access."]
 			: []),
@@ -414,12 +423,13 @@ async function handleLoginSubcommand(
 	coordinator: TurnCoordinator,
 	onRefreshProviderModels: (ctx: ExtensionContext) => Promise<number>,
 ): Promise<void> {
-	const bin = resolveAgyBinary({
+	const binOptions = {
 		configuredBin: coordinator.config.agyBin,
 		geminiDir: coordinator.config.geminiDir,
-	});
+	};
+	const bin = resolveAgyBinary(binOptions);
 	if (!bin) {
-		ctx.ui.notify("agy not found on this machine. Install the Antigravity CLI first.", "error");
+		ctx.ui.notify(describeMissingAgyBinary(binOptions), "error");
 		return;
 	}
 
