@@ -43,7 +43,7 @@ If Google publishes a different boundary, the package will follow it. Please ope
 ## Requirements
 
 - Pi 1.6 or newer
-- Node.js 22.5 or newer
+- Node.js 22.19 or newer (the minimum of Pi 1.6 itself)
 - [Antigravity CLI](https://antigravity.google) (`agy`) 1.5.10 or newer on `PATH`, signed in (`agy acp --login`). Set `PI_AGY_BIN` (or `agyBin` in `antigravity.json`) if `agy` is somewhere else. A path set there must be an executable file: when it is not, the package reports an error and does not look for another `agy`.
 
 ## Install

@@ -2,7 +2,7 @@
 
 ## Setup and checks
 
-Use Node.js 22.5+ and Python 3.11+. Git, npm, and Make must be on `PATH`.
+Use Node.js 22.19+ and Python 3.11+. Git, npm, and Make must be on `PATH`.
 Run all commands from the repository root:
 
 ```sh
