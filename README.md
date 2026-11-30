@@ -71,6 +71,8 @@ Continuing works only from the latest message. If the Antigravity conversation g
 
 `/agy status` shows the backend state; `/agy login` and `/agy logout` manage the Antigravity sign-in. `/agy agent-mode` switches Antigravity's own execution mode (`default`, `accept-edits`, `plan`, `auto`).
 
+Settings live in `antigravity.json` in Pi's agent directory (and in `.pi/antigravity.json` of a trusted project). When such a file is not valid JSON, its settings are ignored and the defaults apply: Pi warns at session start, `/agy status` names the file, and `/agy agent-mode` changes the mode for the session without overwriting the file.
+
 There is no way to use anything but Antigravity's own tools: upstream's `/agy mode` and `/agy bridge` do not exist here, and its tool-mode and bridge settings (`toolMode`, `bridgePiMcp`, `bridgePiSkills`, `bridgePiAgentsMd` in `antigravity.json`, `PI_AGY_TOOL_MODE`, `PI_AGY_BRIDGE_*`) are ignored.
 
 ## What it shows

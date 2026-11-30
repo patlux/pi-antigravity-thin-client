@@ -168,6 +168,54 @@ function readJsonFileSafe(filePath: string): Record<string, unknown> | undefined
 	return undefined;
 }
 
+/** Fork: a config file that exists but cannot be used; `loadBridgeConfig` ignores its settings. */
+export interface BridgeConfigFileProblem {
+	filePath: string;
+	/** Completes the sentence "<filePath> ...", for example "is not valid JSON (...)". */
+	reason: string;
+}
+
+type JsonObjectFileRead =
+	| { kind: "missing" }
+	| { kind: "ok"; value: Record<string, unknown> }
+	| { kind: "invalid"; reason: string };
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function isFileNotFound(error: unknown): boolean {
+	return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+/** Fork: like `readJsonFileSafe`, but tells a missing file from one that cannot be used. */
+function readJsonObjectFile(filePath: string): JsonObjectFileRead {
+	let raw: string;
+	try {
+		raw = fs.readFileSync(filePath, "utf8");
+	} catch (error) {
+		if (isFileNotFound(error)) return { kind: "missing" };
+		return { kind: "invalid", reason: `cannot be read (${errorText(error)})` };
+	}
+	if (raw.trim().length === 0) {
+		return { kind: "ok", value: {} };
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch (error) {
+		return { kind: "invalid", reason: `is not valid JSON (${errorText(error)})` };
+	}
+	if (!isJsonObject(parsed)) {
+		return { kind: "invalid", reason: "does not contain a JSON object" };
+	}
+	return { kind: "ok", value: parsed };
+}
+
 function applyRawConfigObject(base: BridgeConfig, raw: Record<string, unknown>): BridgeConfig {
 	const next: BridgeConfig = { ...base };
 
@@ -291,14 +339,51 @@ export function loadBridgeConfig(options: LoadBridgeConfigOptions = {}): BridgeC
 	return enforceThinClientPolicy(config);
 }
 
-/** 将用户对配置的持久化修改写回全局配置文件 `~/.pi/agent/antigravity.json` */
+/**
+ * Fork: the `antigravity.json` files `loadBridgeConfig` would read for these options but has
+ * to ignore because they cannot be read or parsed. `loadBridgeConfig` then falls back to the
+ * defaults (for example `sandbox: false`), so the caller should tell the user.
+ */
+export function findBridgeConfigFileProblems(
+	options: LoadBridgeConfigOptions = {},
+): BridgeConfigFileProblem[] {
+	const filePaths = [path.join(resolvePiAgentDir(options.env ?? process.env), "antigravity.json")];
+	if (options.isProjectTrusted && options.cwd) {
+		filePaths.push(path.join(options.cwd, ".pi", "antigravity.json"));
+	}
+	const problems: BridgeConfigFileProblem[] = [];
+	for (const filePath of filePaths) {
+		const read = readJsonObjectFile(filePath);
+		if (read.kind === "invalid") {
+			problems.push({ filePath, reason: read.reason });
+		}
+	}
+	return problems;
+}
+
+/** Fork: one line for the user about a config file that is ignored. */
+export function describeBridgeConfigFileProblem(problem: BridgeConfigFileProblem): string {
+	return `Antigravity ignores ${problem.filePath}: the file ${problem.reason}. The defaults apply until you correct it.`;
+}
+
+/**
+ * 将用户对配置的持久化修改写回全局配置文件 `~/.pi/agent/antigravity.json`
+ * Fork: throws instead of writing when the file exists but cannot be read or parsed, so a
+ * typing mistake in it does not cost the user the other settings.
+ */
 export function saveGlobalBridgeConfigPatch(
 	patch: Partial<BridgeConfig>,
 	env: NodeJS.ProcessEnv = process.env,
 ): void {
 	const piAgentDir = resolvePiAgentDir(env);
 	const filePath = path.join(piAgentDir, "antigravity.json");
-	const existing = readJsonFileSafe(filePath) ?? {};
+	const read = readJsonObjectFile(filePath);
+	if (read.kind === "invalid") {
+		throw new Error(
+			`${filePath} ${read.reason}. Correct or remove the file, then repeat the command; it was not changed.`,
+		);
+	}
+	const existing = read.kind === "ok" ? read.value : {};
 	const merged = { ...existing, ...patch };
 	fs.mkdirSync(piAgentDir, { recursive: true });
 	fs.writeFileSync(filePath, `${JSON.stringify(merged, null, 2)}\n`, "utf8");

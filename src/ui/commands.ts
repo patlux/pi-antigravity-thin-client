@@ -35,6 +35,8 @@ import {
 import {
 	type AgyExecutionMode,
 	type BridgeConfig,
+	describeBridgeConfigFileProblem,
+	findBridgeConfigFileProblems,
 	resolveEffectiveFlags,
 	saveGlobalBridgeConfigPatch,
 	type ToolMode,
@@ -366,6 +368,9 @@ async function handleStatusSubcommand(
 		"Thin client: Antigravity's own tools; Pi MCP, skills and AGENTS.md are never passed on",
 		`agy execution mode: ${cfg.agyExecutionMode ?? "from agy settings"}`,
 		`Active session: ${telemetry.agySessionId ?? "none (created with the next prompt)"}`,
+		...findBridgeConfigFileProblems({ cwd: ctx.cwd, isProjectTrusted: ctx.isProjectTrusted() }).map(
+			(problem) => `Note: ${describeBridgeConfigFileProblem(problem)}`,
+		),
 	];
 
 	if (typeof telemetry.usedTokens === "number") {
@@ -411,10 +416,22 @@ async function handleAgentModeSubcommand(
 		agyExecutionMode: chosen,
 	};
 	coordinator.setConfig(nextConfig);
-	saveGlobalBridgeConfigPatch({ agyExecutionMode: chosen });
+	let saveError: string | undefined;
+	try {
+		saveGlobalBridgeConfigPatch({ agyExecutionMode: chosen });
+	} catch (error) {
+		saveError = error instanceof Error ? error.message : String(error);
+	}
 	await coordinator.applyExecutionModeLive(chosen);
 	updateAntigravityStatusBar(ctx, nextConfig, coordinator.getTelemetrySnapshot());
 
+	if (saveError) {
+		ctx.ui.notify(
+			`agy execution mode set to ${chosen} for this Pi session, but not saved: ${saveError}`,
+			"warning",
+		);
+		return;
+	}
 	ctx.ui.notify(`agy execution mode set to ${chosen}.`, "info");
 }
 

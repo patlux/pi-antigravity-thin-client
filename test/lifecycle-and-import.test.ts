@@ -748,6 +748,65 @@ describe("extension lifecycle hooks (src/index.ts)", () => {
 		}
 	});
 
+	it("warns on session_start about an antigravity.json it cannot parse, but only with a UI", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-broken-config-"));
+		const agentDir = path.join(root, "agent");
+		const geminiDir = path.join(root, ".gemini");
+		// A fresh model cache, so session_start starts no catalog probe.
+		fs.mkdirSync(path.join(agentDir, "cache"), { recursive: true });
+		fs.writeFileSync(
+			path.join(agentDir, "cache", "antigravity-models.json"),
+			JSON.stringify({
+				version: 1,
+				updatedAt: Date.now(),
+				models: [{ ...TEST_MODEL, type: "chat" }],
+				modelEfforts: { "gemini-4-neon": ["high"] },
+			}),
+		);
+		const configFile = path.join(agentDir, "antigravity.json");
+		fs.writeFileSync(configFile, '{\n  "sandbox": true,\n}\n');
+		const noopAgy = writeExecutableScript(root, "noop-agy", "process.exit(1);\n");
+
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const prevBin = process.env.PI_AGY_BIN;
+		const prevGemini = process.env.PI_AGY_GEMINI_DIR;
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		process.env.PI_AGY_BIN = noopAgy;
+		process.env.PI_AGY_GEMINI_DIR = geminiDir;
+
+		const harness = createExtensionHarness();
+		antigravityBridgeExtension(harness.pi);
+
+		try {
+			const headless = createUiContext({ cwd: root, piSessionId: "pi-cfg-headless", hasUI: false, mode: "print" });
+			await harness.emit("session_start", {}, headless.ctx);
+			assert.deepEqual(headless.ui.notes, [], "no notification without a UI");
+
+			const interactive = createUiContext({ cwd: root, piSessionId: "pi-cfg-ui" });
+			await harness.emit("session_start", {}, interactive.ctx);
+			assert.equal(interactive.ui.notes.length, 1);
+			assert.equal(interactive.ui.notes[0].level, "warning");
+			assert.ok(interactive.ui.notes[0].message.includes(configFile), interactive.ui.notes[0].message);
+			assert.ok(interactive.ui.notes[0].message.includes("not valid JSON"), interactive.ui.notes[0].message);
+
+			// Once the file is correct again, the next session start is quiet and uses it.
+			fs.writeFileSync(configFile, '{ "sandbox": true }');
+			const corrected = createUiContext({ cwd: root, piSessionId: "pi-cfg-ui-2" });
+			await harness.emit("session_start", {}, corrected.ctx);
+			assert.deepEqual(corrected.ui.notes, []);
+		} finally {
+			const dummy = createUiContext({ cwd: root, piSessionId: "shutdown" });
+			await harness.emit("session_shutdown", {}, dummy.ctx);
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			if (prevBin === undefined) delete process.env.PI_AGY_BIN;
+			else process.env.PI_AGY_BIN = prevBin;
+			if (prevGemini === undefined) delete process.env.PI_AGY_GEMINI_DIR;
+			else process.env.PI_AGY_GEMINI_DIR = prevGemini;
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("tears down previous session ledger and watcher on session switch, model_select, before_agent_start, session_compact, session_tree, and /agy logout", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-ext-lifecycle-"));
 		const agentDir = path.join(root, "agent");

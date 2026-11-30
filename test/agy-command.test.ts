@@ -425,6 +425,37 @@ rl.on("line", (line) => {
 		);
 	});
 
+	it("/agy agent-mode keeps an antigravity.json it cannot parse, and /agy status names the file", async () => {
+		const broken = '{\n  "sandbox": true,\n  "idleReleaseMinutes": 5,\n}\n';
+		await withAgyCommand(async (run, _agy, recorder, agentDir) => {
+			const file = path.join(agentDir, "antigravity.json");
+			fs.mkdirSync(agentDir, { recursive: true });
+			fs.writeFileSync(file, broken);
+
+			await run("agent-mode plan");
+			assert.equal(recorder.notes.length, 1);
+			assert.equal(recorder.notes[0].level, "warning");
+			assert.ok(
+				recorder.notes[0].message.startsWith(
+					"agy execution mode set to plan for this Pi session, but not saved: ",
+				),
+				recorder.notes[0].message,
+			);
+			assert.ok(recorder.notes[0].message.includes(file), recorder.notes[0].message);
+			assert.equal(fs.readFileSync(file, "utf8"), broken, "the user's settings are still in the file");
+
+			await run("status");
+			assert.equal(recorder.selects.length, 1);
+			assert.ok(recorder.selects[0].items.includes("agy execution mode: plan"));
+			assert.ok(
+				recorder.selects[0].items.some(
+					(line) => line.startsWith("Note: Antigravity ignores ") && line.includes(file),
+				),
+				recorder.selects[0].items.join("\n"),
+			);
+		});
+	});
+
 	it("/agy status warns when agy version is older than 1.5.1 and stays quiet for 1.5.1+", async () => {
 		const hint = "Note: agy 1.5.1 or newer is recommended for full model access.";
 

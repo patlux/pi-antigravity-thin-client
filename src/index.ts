@@ -29,7 +29,12 @@ import {
 	probeLiveAntigravityCatalog,
 	readCachedCatalog,
 } from "./catalog/model-discovery.ts";
-import { loadBridgeConfig, resolvePiAgentDir } from "./config.ts";
+import {
+	describeBridgeConfigFileProblem,
+	findBridgeConfigFileProblems,
+	loadBridgeConfig,
+	resolvePiAgentDir,
+} from "./config.ts";
 import { discoverAgySkillDirectoriesForPi } from "./session/customization-mounter.ts";
 import { IdleAgyReleaser } from "./session/idle-release.ts";
 import { extractVisibleMessages } from "./session/reconcile.ts";
@@ -326,10 +331,14 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 			invalidatePrevious = coordinator.invalidatePiSession(previousPiSessionId).catch(() => {});
 		}
 
-		currentConfig = loadBridgeConfig({
-			cwd: ctx.cwd,
-			isProjectTrusted: ctx.isProjectTrusted(),
-		});
+		const configSource = { cwd: ctx.cwd, isProjectTrusted: ctx.isProjectTrusted() };
+		currentConfig = loadBridgeConfig(configSource);
+		// Fork: an antigravity.json with a typing mistake would otherwise lose its settings silently.
+		if (ctx.hasUI) {
+			for (const problem of findBridgeConfigFileProblems(configSource)) {
+				ctx.ui.notify(describeBridgeConfigFileProblem(problem), "warning");
+			}
+		}
 		coordinator.setConfig(currentConfig);
 		coordinator.setActiveContext(ctx);
 		toolActivation.syncForContext(ctx, currentConfig);
