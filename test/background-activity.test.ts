@@ -2381,4 +2381,81 @@ describe("agy 1.5.20 in-turn autonomous card suppression and daemon/pending-work
 			fs.rmSync(brain, { recursive: true, force: true });
 		}
 	});
+
+	it("marks tasks canceled on system-wide force-cancellation and server-restart notices without masking newer tasks", () => {
+		const line = (obj: Record<string, unknown>) => JSON.stringify(obj);
+		// 1. Undelivered system stop notice in messages/*.json (e.g. timer killed by session/cancel before next prompt).
+		const firstTimerSteps = steps([
+			line({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-29T23:52:47Z", content: "wait" }),
+			line({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-29T23:53:13Z", tool_calls: [{ name: "schedule", args: { DurationSeconds: "1320", Prompt: "\"Check E2E\"" } }] }),
+			line({ step_index: 2, source: "MODEL", type: "GENERIC", status: "RUNNING", created_at: "2026-11-29T23:53:21Z", content: `Tool is running as a background task with task id: ${CONV}/task-2\nTask Description: Timer: 22m, Prompt: Check E2E\nTask logs are available at: file:///x` }),
+			line({ step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-29T23:53:21Z", content: "Timer set." }),
+		]);
+		const stopNotice = parseTaskMessage(
+			JSON.stringify({
+				id: "stop-1",
+				recipient: CONV,
+				sender: "system",
+				priority: "MESSAGE_PRIORITY_LOW",
+				timestamp: "2026-11-30T00:08:26.807789Z",
+				hideFromUser: true,
+				content:
+					"[Notice] All your subagents and background tasks have been stopped due to user force cancellation. If you want a subagent to continue working, it needs to be revived by sending it a new message.",
+			}),
+		);
+		assert.ok(stopNotice);
+
+		const beforeStop = deriveAgyActivity(firstTimerSteps, []);
+		assert.equal(beforeStop.tasks[0]?.finished, undefined, "timer is running before the stop notice");
+
+		const afterUndeliveredStop = deriveAgyActivity(firstTimerSteps, [stopNotice]);
+		assert.equal(afterUndeliveredStop.tasks[0]?.finished?.outcome, "canceled");
+		assert.equal(afterUndeliveredStop.tasks[0]?.finished?.atMs, Date.parse("2026-11-30T00:08:26.807789Z"));
+
+		// 2. After a new turn delivers that notice in SYSTEM_MESSAGE and starts a new timer, only the old timer is canceled.
+		const nextTurnSteps = steps([
+			...firstTimerSteps.map((s) =>
+				line({
+					step_index: s.index,
+					source: s.source,
+					type: s.type,
+					status: s.status,
+					created_at: s.createdAtMs ? new Date(s.createdAtMs).toISOString() : undefined,
+					content: s.content,
+					tool_calls: s.toolCalls.map((call) => ({ name: call.name, args: call.args })),
+				}),
+			),
+			line({ step_index: 4, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-30T00:10:00Z", content: "retry" }),
+			line({
+				step_index: 5,
+				source: "SYSTEM",
+				type: "SYSTEM_MESSAGE",
+				status: "DONE",
+				created_at: "2026-11-30T00:10:00Z",
+				content:
+					"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T00:08:26Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to user force cancellation.\n</SYSTEM_MESSAGE>",
+			}),
+			line({ step_index: 6, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-30T00:10:01Z", tool_calls: [{ name: "schedule", args: { DurationSeconds: "600", Prompt: "\"Check again\"" } }] }),
+			line({ step_index: 7, source: "MODEL", type: "GENERIC", status: "RUNNING", created_at: "2026-11-30T00:10:02Z", content: `Tool is running as a background task with task id: ${CONV}/task-7\nTask Description: Timer: 10m, Prompt: Check again\nTask logs are available at: file:///x` }),
+		]);
+		const afterNextTurn = deriveAgyActivity(nextTurnSteps, [stopNotice]);
+		assert.equal(afterNextTurn.tasks[0]?.finished?.outcome, "canceled", "prior timer stays canceled");
+		assert.equal(afterNextTurn.tasks[1]?.finished, undefined, "new timer started after stop notice stays active");
+
+		// 3. Server restart notice cancels task-7 too.
+		const restartNotice = parseTaskMessage(
+			JSON.stringify({
+				id: "stop-2",
+				recipient: CONV,
+				sender: "system",
+				priority: "MESSAGE_PRIORITY_LOW",
+				timestamp: "2026-11-30T00:15:00.123Z",
+				content: "[Notice] All your subagents and background tasks have been stopped due to server restart.",
+			}),
+		);
+		assert.ok(restartNotice);
+		const afterRestart = deriveAgyActivity(nextTurnSteps, [stopNotice, restartNotice]);
+		assert.equal(afterRestart.tasks[1]?.finished?.outcome, "canceled");
+		assert.equal(afterRestart.tasks[1]?.finished?.atMs, Date.parse("2026-11-30T00:15:00.123Z"));
+	});
 });

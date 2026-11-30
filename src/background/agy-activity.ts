@@ -239,6 +239,8 @@ const TASK_NOT_RUNNING_PATTERN = /cannot kill task "([^"]+)": task is not runnin
 const TASK_STATUS_PATTERN = /^Task:\s*(\S+)\r?\nStatus:\s*(\S+)/;
 const NO_RUNNING_TASKS_PATTERN = /^No background tasks are currently running\.?$/;
 const RUNNING_TASKS_LIST_PATTERN = /^You have (\d+) background task\(s\) currently running:\r?\n([\s\S]+)$/;
+const ALL_TASKS_STOPPED_PATTERN =
+	/^\[Notice\]\s+All your subagents and background tasks have been stopped\b/i;
 const EXIT_CODE_PATTERN = /Command exited with code (-?\d+)/;
 const MESSAGE_LINE_PATTERN = /(?:^|\r?\n|<SYSTEM_MESSAGE>\s*)(\[Message\][^\r\n]*)/g;
 
@@ -280,6 +282,10 @@ function isErrorOrCanceledStepStatus(status: string): boolean {
 
 function isInheritModel(model: string | undefined): boolean {
 	return model !== undefined && model.trim().toLowerCase() === "inherit";
+}
+
+function isAllTasksStoppedNotice(sender: string, content: string): boolean {
+	return sender.trim().toLowerCase() === "system" && ALL_TASKS_STOPPED_PATTERN.test(content.trim());
 }
 
 interface DeliveredMessage {
@@ -576,6 +582,7 @@ export function deriveAgyActivity(
 	const tasksById = new Map<string, BackgroundTask>();
 	const taskKinds = new Map<string, BackgroundTask["kind"]>();
 	const timerConditions = new Map<string, string>();
+	const deliveredStopNoticeTimes: number[] = [];
 	const finishTask = (
 		task: BackgroundTask | undefined,
 		outcome: TaskOutcome,
@@ -604,6 +611,17 @@ export function deriveAgyActivity(
 			for (const delivered of deliveredList) {
 				const sender = delivered.sender;
 				const atMs = delivered.timestampMs ?? step.createdAtMs;
+				if (isAllTasksStoppedNotice(sender, delivered.content)) {
+					for (const task of tasks) {
+						if (!task.finished && task.stepIndex < step.index) {
+							finishTask(task, "canceled", atMs);
+						}
+					}
+					if (atMs !== undefined) {
+						deliveredStopNoticeTimes.push(atMs);
+					}
+					continue;
+				}
 				const senderTaskId = shortTaskId(sender);
 				if (senderTaskId) {
 					const task = tasksById.get(senderTaskId);
@@ -748,6 +766,37 @@ export function deriveAgyActivity(
 						finishTask(task, task.kind === "timer" || task.kind === "cron" ? "canceled" : "ok", atMs);
 					}
 				}
+			}
+		}
+	}
+
+	// Reconcile undelivered system-wide stop notices (force cancellation or server restart),
+	// which agy writes to `messages/*.json` without a per-task message for killed timers/crons.
+	const undeliveredSystemStops: Array<TaskMessage & { timestampMs: number }> = [];
+	for (const message of messages) {
+		const ts = message.timestampMs;
+		if (ts === undefined || !isAllTasksStoppedNotice(message.senderId, message.content)) continue;
+		if (deliveredStopNoticeTimes.some((deliveredAt) => Math.abs(deliveredAt - ts) < 1_000)) {
+			continue;
+		}
+		undeliveredSystemStops.push({ ...message, timestampMs: ts });
+	}
+	undeliveredSystemStops.sort((a, b) => a.timestampMs - b.timestampMs);
+	for (const stopNotice of undeliveredSystemStops) {
+		const stopAtMs = stopNotice.timestampMs;
+		for (const task of tasks) {
+			if (task.finished) continue;
+			const startedBeforeStop =
+				task.startedAtMs !== undefined
+					? task.startedAtMs <= stopAtMs
+					: !ordered.some(
+							(step) =>
+								step.index <= task.stepIndex &&
+								step.createdAtMs !== undefined &&
+								step.createdAtMs > stopAtMs,
+						);
+			if (startedBeforeStop) {
+				finishTask(task, "canceled", stopAtMs);
 			}
 		}
 	}
