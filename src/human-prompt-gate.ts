@@ -135,10 +135,13 @@ export class HumanPromptGate {
 	 * expanded from a `/skill:` or `/template` command no longer equals the typed
 	 * input, so a pending slash command matches by position when no text does.
 	 * Inputs older than the match were handled without a message and are dropped.
+	 * A typed input that never became a message (another extension handled or
+	 * rewrote it) stays pending, so a later input from an extension or RPC that
+	 * matches the same text wins over it.
 	 */
 	private takeMatchingInput(text: string): PendingInput | undefined {
 		const trimmedText = text.trim();
-		let index = this.pending.findIndex((input) => {
+		const matchesText = (input: PendingInput): boolean => {
 			if (input.text === text || (input.text.length > 0 && text.startsWith(input.text))) {
 				return true;
 			}
@@ -147,7 +150,14 @@ export class HumanPromptGate {
 				trimmedInput === trimmedText ||
 				(trimmedInput.length > 0 && trimmedText.startsWith(trimmedInput))
 			);
-		});
+		};
+		let index = this.pending.findIndex(matchesText);
+		if (index >= 0) {
+			const automated = this.pending.findLastIndex(
+				(input) => input.source !== "interactive" && matchesText(input),
+			);
+			if (automated > index) index = automated;
+		}
 		if (index < 0) {
 			const now = this.now();
 			index = this.pending.findIndex((input, idx) => {

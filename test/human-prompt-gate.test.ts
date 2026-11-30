@@ -205,6 +205,39 @@ describe("HumanPromptGate", () => {
 		assert.equal(gate.isHuman(fromExtension), false);
 	});
 
+	it("does not lend a handled input to an extension message that starts with or equals its text", () => {
+		let now = 0;
+		const gate = new HumanPromptGate({ now: () => now });
+
+		// Another extension handled "ping"; hours later an extension sends a longer text.
+		gate.noteInput("interactive", "ping");
+		now += 3 * 60 * 60 * 1000;
+		const longer = user("ping the server and keep going", 2);
+		gate.noteInput("extension", "ping the server and keep going");
+		gate.noteUserMessage(longer);
+		assert.equal(gate.isHuman(longer), false);
+		assert.throws(() => gate.authorize([longer], false), new RegExp(escape(AUTOMATED_PROMPT_REFUSED)));
+
+		// The same with exactly the text the human typed before.
+		gate.noteInput("interactive", "continue");
+		const same = user("continue", 3);
+		gate.noteInput("rpc", "continue");
+		gate.noteUserMessage(same);
+		assert.equal(gate.isHuman(same), false);
+		assert.throws(() => gate.authorize([same], false), new RegExp(escape(AUTOMATED_PROMPT_REFUSED)));
+	});
+
+	it("keeps queued typed messages when one is the start of the other", () => {
+		const gate = new HumanPromptGate();
+		const first = user("fix it", 1);
+		const second = user("fix", 2);
+		gate.noteInput("interactive", "fix it");
+		gate.noteInput("interactive", "fix");
+		gate.noteUserMessage(first);
+		gate.noteUserMessage(second);
+		gate.authorize([first, second], true);
+	});
+
 	it("keeps typed steering messages and their order", () => {
 		const gate = new HumanPromptGate();
 		const first = user("also check tests", 1);
