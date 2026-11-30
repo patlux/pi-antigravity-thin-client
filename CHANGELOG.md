@@ -2,6 +2,26 @@
 
 Fork releases of pi-antigravity-thin-client. Versions follow SemVer; entries come from the Markdown changesets in `.changeset/`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the release workflow. The upstream changelog of pi-antigravity-bridge is in [docs/upstream/CHANGELOG.md](docs/upstream/CHANGELOG.md).
 
+## 0.4.0 - 2026-11-30
+
+Upstream base: pi-antigravity-bridge 0.1.16.
+
+### Added
+
+- Stop the agy process of a Pi session after 30 quiet minutes (`idleReleaseMinutes`, `PI_AGY_IDLE_RELEASE_MINUTES`). The next prompt continues the conversation in a new process, which reads the current sign-ins of Antigravity's MCP servers instead of outdated ones that sign everyone out on servers with rotating refresh tokens.
+
+### Fixed
+
+- Continue conversations after idle release or a Pi restart under Bun by reading cleanly closed WAL SQLite conversation databases with mode=ro&immutable=1 when no -wal file exists, instead of failing with SQLITE_CANTOPEN and refusing to replay.
+- Tell the user to start a fresh session with /new when Antigravity rejects a corrupted or malformed saved media item (400 INVALID_MEDIA), and anchor settled failed or stopped agy-tools turns that reached Antigravity so idle release and Pi restarts can resume the conversation.
+- Keep agy's own agentMode from settings.json unless agyExecutionMode is explicitly configured or changed with /agy agent-mode.
+- Pause the 15-minute prompt inactivity watchdog while Antigravity waits on active non-daemon background tasks, timers, subagents, or working swarm workers, and avoid duplicating in-turn autonomous cards under agy 1.5.20+.
+- Mark unfinished background tasks and timers canceled when Antigravity records a system-wide force-cancellation or server-restart notice.
+- Refuse a message from an extension or RPC whose text equals or starts with something you typed earlier that never became a message of its own (for example because another extension handled or rewrote that input). Before, the earlier typed input marked such a message as typed by you.
+- Report an error when the agy path set as agyBin in antigravity.json or as PI_AGY_BIN is not an executable file. Before, the package silently started another agy from PATH or a standard location instead.
+- Warn at session start and in /agy status when antigravity.json is not valid JSON, instead of silently using the defaults (for example sandbox off). /agy agent-mode no longer overwrites such a file and its other settings; it changes the mode for the session and says that it was not saved.
+- Declare Node.js 22.19 as the minimum in package.json, README and CONTRIBUTING. The declared 22.5 never worked: the extension needs node:sqlite without a flag (Node.js 22.13 or newer), and Pi 1.6 itself needs 22.19.
+
 ## 0.3.1 - 2026-11-27
 
 Upstream base: pi-antigravity-bridge 0.1.16.
