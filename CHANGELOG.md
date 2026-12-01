@@ -2,6 +2,14 @@
 
 Fork releases of pi-antigravity-thin-client. Versions follow SemVer; entries come from the Markdown changesets in `.changeset/`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the release workflow. The upstream changelog of pi-antigravity-bridge is in [docs/upstream/CHANGELOG.md](docs/upstream/CHANGELOG.md).
 
+## 0.5.0 - 2026-12-01
+
+Upstream base: pi-antigravity-bridge 0.1.16.
+
+### Changed
+
+- Align the thin-client policy and documentation with Google's updated Antigravity Terms of Service and FAQ (1 December 2026): allow headless runs (`pi -p`, RPC, subagents, workflows) and programmatic prompts from `/goal` and extensions while keeping `agy-tools` pinned and refusing Pi tool/MCP/skill/`AGENTS.md` bridges, SQLite writes, conversation replay, stateless auxiliary inference requests, and empty continuations.
+
 ## 0.4.0 - 2026-11-30
 
 Upstream base: pi-antigravity-bridge 0.1.16.
