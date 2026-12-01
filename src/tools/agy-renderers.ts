@@ -32,6 +32,12 @@ export interface AgyDiffPayload {
 	newText: string;
 }
 
+export interface AgyQuestionAnswer {
+	question: string;
+	answers: string[];
+	status?: "answered" | "skipped" | "cancelled" | "declined";
+}
+
 export interface AgyMirrorToolDetails {
 	kind?: string;
 	title?: string;
@@ -42,6 +48,7 @@ export interface AgyMirrorToolDetails {
 	query?: string;
 	agentRole?: string;
 	diffs?: AgyDiffPayload[];
+	questions?: AgyQuestionAnswer[];
 	status?: string;
 }
 
@@ -71,6 +78,31 @@ function formatDisplayPath(rawPath: string | undefined, cwd: string): string {
 	} catch {
 		return rawPath;
 	}
+}
+
+function normalizeQaLine(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
+
+function formatQuestionAnswerValue(entry: AgyQuestionAnswer): string {
+	if (entry.status === "cancelled") return "(cancelled)";
+	if (entry.status === "declined") return "(declined)";
+	if (entry.status === "skipped") return "(skipped)";
+	const answers = entry.answers.map(normalizeQaLine).filter((item) => item.length > 0);
+	if (answers.length === 0) return "(no answer)";
+	return answers.join(", ");
+}
+
+export function formatQuestionAnswersText(questions: readonly AgyQuestionAnswer[]): string {
+	const numbered = questions.length > 1;
+	return questions
+		.map((entry, idx) => {
+			const qLabel = numbered ? `Q${idx + 1}:` : "Q:";
+			const aLabel = numbered ? `A${idx + 1}:` : "A:";
+			const question = normalizeQaLine(entry.question);
+			return `${qLabel} ${question}\n${aLabel} ${formatQuestionAnswerValue(entry)}`;
+		})
+		.join("\n");
 }
 
 function extractResultText(result: AgentToolResult<AgyMirrorToolDetails>): string {
@@ -226,6 +258,9 @@ export function getMirrorToolRenderers(toolName: AgyMirrorToolName): ToolRendere
 							0,
 						);
 					}
+					if (internalTool === "ask_question") {
+						return new Text(`${theme.fg("toolTitle", theme.bold("question"))}${duration}`, 0, 0);
+					}
 					if (internalTool) {
 						return new Text(`${theme.fg("toolTitle", theme.bold(internalTool))}${duration}`, 0, 0);
 					}
@@ -270,6 +305,41 @@ export function getMirrorToolRenderers(toolName: AgyMirrorToolName): ToolRendere
 					);
 					return new Text(text, 0, 0);
 				}
+			}
+
+			if (details.questions && details.questions.length > 0) {
+				const numbered = details.questions.length > 1;
+				const qaLines: string[] = [];
+				for (let idx = 0; idx < details.questions.length; idx++) {
+					const entry = details.questions[idx];
+					const qLabel = numbered ? `Q${idx + 1}:` : "Q:";
+					const aLabel = numbered ? `A${idx + 1}:` : "A:";
+					const question = normalizeQaLine(entry.question);
+					const value = formatQuestionAnswerValue(entry);
+					const isNegative = entry.status === "cancelled" || entry.status === "declined";
+					const isMuted = entry.status === "skipped" || (!isNegative && value === "(no answer)");
+					const styledValue = isNegative
+						? theme.fg("warning", value)
+						: isMuted
+							? theme.fg("dim", value)
+							: theme.fg("accent", value);
+					qaLines.push(`${theme.fg("muted", qLabel)} ${theme.fg("toolOutput", question)}`);
+					qaLines.push(`${theme.fg("muted", aLabel)} ${styledValue}`);
+				}
+				const shownCount = options.expanded
+					? qaLines.length
+					: Math.min(qaLines.length, COLLAPSED_PREVIEW_LINES);
+				return new Text(
+					appendExpandHint(
+						qaLines.slice(0, shownCount),
+						qaLines.length,
+						shownCount,
+						theme,
+						context.keyHint.bind(context),
+					),
+					0,
+					0,
+				);
 			}
 
 			if (!rawText) {

@@ -27,6 +27,8 @@ import {
 	type AgyDiffPayload,
 	type AgyMirrorToolDetails,
 	type AgyMirrorToolName,
+	type AgyQuestionAnswer,
+	formatQuestionAnswersText,
 	getMirrorToolRenderers,
 } from "./agy-renderers.ts";
 
@@ -119,6 +121,7 @@ const OPTION_LABEL_LIMIT = 512;
 const QUESTION_TEXT_LIMIT = 8_000;
 const APPROVAL_DETAIL_LIMIT = 160;
 const APPROVAL_TITLE_LIMIT = 240;
+const MAX_PENDING_QUESTION_RECORDS = 16;
 
 /** Copies a sliced string so V8 does not retain the much larger backing string. */
 function copyBoundedText(text: string): string {
@@ -543,6 +546,8 @@ interface TrackedMirrorCallState {
 	status: AcpToolStatus;
 	contentBlocks: Array<TextContent | ImageContent>;
 	diffs: AgyDiffPayload[];
+	questions?: AgyQuestionAnswer[];
+	questionsFinalized?: boolean;
 	rawOutputText?: string;
 	completed: boolean;
 	failed: boolean;
@@ -783,7 +788,50 @@ interface ElicitationChoiceOption {
 	label: string;
 }
 
-const GENERIC_ELICITATION_COUNT_MESSAGE = /^(?:answer\s+)?\d+\s+questions?$/i;
+const GENERIC_ELICITATION_COUNT_MESSAGE =
+	/^(?:(?:answer\s+)?\d+\s+questions?|the\s+agent\s+has\s+(?:a|\d+)\s+questions?\.?)$/i;
+const NUMBERED_QUESTION_KEY = /^q(\d+)(__?other)?$/;
+
+function orderElicitationEntries(
+	entries: ReadonlyArray<[string, AcpElicitationPropertySchema]>,
+): Array<[string, AcpElicitationPropertySchema]> {
+	if (entries.length <= 1) return [...entries];
+	const parsed: Array<{
+		key: string;
+		schema: AcpElicitationPropertySchema;
+		index: number;
+		isOther: boolean;
+	}> = [];
+	for (const [key, schema] of entries) {
+		const match = NUMBERED_QUESTION_KEY.exec(key);
+		if (!match) {
+			return [...entries];
+		}
+		parsed.push({
+			key,
+			schema,
+			index: Number.parseInt(match[1], 10),
+			isOther: match[2] !== undefined,
+		});
+	}
+	return parsed
+		.sort((a, b) => a.index - b.index || Number(a.isOther) - Number(b.isOther))
+		.map((item) => [item.key, item.schema]);
+}
+
+function makeQuestionAnswer(
+	question: string,
+	answers: readonly string[],
+	status: AgyQuestionAnswer["status"] = "answered",
+): AgyQuestionAnswer {
+	return {
+		question: boundHeadText(toSingleLine(question), QUESTION_TEXT_LIMIT),
+		answers: answers
+			.map((answer) => boundHeadText(toSingleLine(answer), QUESTION_TEXT_LIMIT))
+			.filter((answer) => answer.length > 0),
+		status,
+	};
+}
 
 function formatElicitationPromptTitle(
 	message: string | undefined,
@@ -889,6 +937,9 @@ function extractSingleChoiceOptions(
 	if (Array.isArray(propSchema.oneOf) && propSchema.oneOf.length > 0) {
 		return extractTitledOptions(propSchema.oneOf);
 	}
+	if (Array.isArray(propSchema.anyOf) && propSchema.anyOf.length > 0) {
+		return extractTitledOptions(propSchema.anyOf);
+	}
 	if (Array.isArray(propSchema.enum) && propSchema.enum.length > 0) {
 		return extractEnumOptions(propSchema.enum, propSchema.enumNames);
 	}
@@ -902,6 +953,9 @@ function extractMultiChoiceOptions(
 	if (Array.isArray(propSchema.items.anyOf) && propSchema.items.anyOf.length > 0) {
 		return extractTitledOptions(propSchema.items.anyOf);
 	}
+	if (Array.isArray(propSchema.items.oneOf) && propSchema.items.oneOf.length > 0) {
+		return extractTitledOptions(propSchema.items.oneOf);
+	}
 	if (Array.isArray(propSchema.items.enum) && propSchema.items.enum.length > 0) {
 		return extractEnumOptions(propSchema.items.enum);
 	}
@@ -912,6 +966,7 @@ function isPlainTextField(propSchema: AcpElicitationPropertySchema): boolean {
 	if (propSchema.type !== undefined && propSchema.type !== "string") return false;
 	if (Array.isArray(propSchema.enum) && propSchema.enum.length > 0) return false;
 	if (Array.isArray(propSchema.oneOf) && propSchema.oneOf.length > 0) return false;
+	if (Array.isArray(propSchema.anyOf) && propSchema.anyOf.length > 0) return false;
 	return true;
 }
 
@@ -962,6 +1017,11 @@ export interface EmptyResultContext {
  */
 export class AgyTurnMirrorBroker {
 	private readonly calls = new Map<string, TrackedMirrorCallState>();
+	private readonly pendingQuestionAnswers = new Map<string, AgyQuestionAnswer[][]>();
+	private readonly pendingQuestionAnswersByCallId = new Map<
+		string,
+		{ agySessionId?: string; questions: AgyQuestionAnswer[] }
+	>();
 	private fallbackUiContext?: ExtensionContext;
 	private uiDialogMutex: Promise<void> = Promise.resolve();
 	private emptyResultNote?: (context: EmptyResultContext) => string | undefined;
@@ -973,6 +1033,85 @@ export class AgyTurnMirrorBroker {
 			() => undefined,
 		);
 		return task;
+	}
+
+	private findActiveQuestionCall(
+		sessionId: string | undefined,
+		toolCallId?: string,
+	): TrackedMirrorCallState | undefined {
+		if (toolCallId) {
+			const direct = this.calls.get(toolCallId);
+			if (direct && !direct.completed && !direct.questionsFinalized) {
+				if (!sessionId || direct.agySessionId === sessionId) {
+					return direct;
+				}
+			}
+		}
+		const candidates: TrackedMirrorCallState[] = [];
+		for (const state of this.calls.values()) {
+			if (state.tool !== "ask_question" || state.completed || state.questionsFinalized) continue;
+			if (sessionId && state.agySessionId !== sessionId) continue;
+			candidates.push(state);
+		}
+		if (sessionId) return candidates[0];
+		return candidates.length === 1 ? candidates[0] : undefined;
+	}
+
+	private enqueuePendingQuestions(
+		sessionId: string | undefined,
+		toolCallId: string | undefined,
+		questions: AgyQuestionAnswer[],
+	): void {
+		if (questions.length === 0) return;
+		if (toolCallId) {
+			if (this.pendingQuestionAnswersByCallId.size >= MAX_PENDING_QUESTION_RECORDS * 4) {
+				const oldestKey = this.pendingQuestionAnswersByCallId.keys().next().value;
+				if (oldestKey !== undefined) {
+					this.pendingQuestionAnswersByCallId.delete(oldestKey);
+				}
+			}
+			this.pendingQuestionAnswersByCallId.set(toolCallId, {
+				agySessionId: sessionId,
+				questions,
+			});
+			return;
+		}
+		if (!sessionId) return;
+		const queue = this.pendingQuestionAnswers.get(sessionId) ?? [];
+		if (queue.length >= MAX_PENDING_QUESTION_RECORDS) {
+			queue.shift();
+		}
+		queue.push(questions);
+		this.pendingQuestionAnswers.set(sessionId, queue);
+	}
+
+	private takePendingQuestions(
+		sessionId: string,
+		toolCallId: string,
+		isAskQuestionTool: boolean,
+	): AgyQuestionAnswer[] | undefined {
+		const byCallId = this.pendingQuestionAnswersByCallId.get(toolCallId);
+		if (byCallId && (!byCallId.agySessionId || byCallId.agySessionId === sessionId)) {
+			this.pendingQuestionAnswersByCallId.delete(toolCallId);
+			return byCallId.questions;
+		}
+		if (!isAskQuestionTool) return undefined;
+		const queue = this.pendingQuestionAnswers.get(sessionId);
+		if (!queue || queue.length === 0) return undefined;
+		const next = queue.shift();
+		if (queue.length === 0) {
+			this.pendingQuestionAnswers.delete(sessionId);
+		}
+		return next;
+	}
+
+	private clearPendingQuestionsForSession(agySessionId: string): void {
+		this.pendingQuestionAnswers.delete(agySessionId);
+		for (const [callId, entry] of this.pendingQuestionAnswersByCallId.entries()) {
+			if (entry.agySessionId === agySessionId) {
+				this.pendingQuestionAnswersByCallId.delete(callId);
+			}
+		}
 	}
 
 	/** Supplies a note for calls that agy finished without output (background tasks, timers). */
@@ -1106,6 +1245,18 @@ export class AgyTurnMirrorBroker {
 			state.rawOutputText = rawText;
 		}
 
+		if (!state.questionsFinalized && (!state.questions || state.questions.length === 0)) {
+			const pendingQuestions = this.takePendingQuestions(
+				agySessionId,
+				payload.toolCallId,
+				state.tool === "ask_question",
+			);
+			if (pendingQuestions) {
+				state.questions = pendingQuestions;
+				state.questionsFinalized = true;
+			}
+		}
+
 		if (isTerminal) {
 			state.completed = true;
 			state.failed = payload.status === "failed";
@@ -1154,7 +1305,11 @@ export class AgyTurnMirrorBroker {
 			return finalRes;
 		}
 
-		if (state.contentBlocks.length > 0 || state.diffs.length > 0) {
+		if (
+			state.contentBlocks.length > 0 ||
+			state.diffs.length > 0 ||
+			(state.questions && state.questions.length > 0)
+		) {
 			onUpdate?.(this.buildToolResult(state));
 		}
 
@@ -1198,6 +1353,17 @@ export class AgyTurnMirrorBroker {
 	completePendingCallsImplicitly(agySessionId: string): void {
 		for (const state of Array.from(this.calls.values())) {
 			if (state.agySessionId !== agySessionId || state.completed) continue;
+			if (!state.questionsFinalized && (!state.questions || state.questions.length === 0)) {
+				const pendingQuestions = this.takePendingQuestions(
+					agySessionId,
+					state.toolCallId,
+					state.tool === "ask_question",
+				);
+				if (pendingQuestions) {
+					state.questions = pendingQuestions;
+					state.questionsFinalized = true;
+				}
+			}
 			state.completed = true;
 			state.status = "completed";
 			if (state.resolveCompletion) {
@@ -1206,10 +1372,12 @@ export class AgyTurnMirrorBroker {
 				resolver(this.buildToolResult(state));
 			}
 		}
+		this.clearPendingQuestionsForSession(agySessionId);
 	}
 
 	/** 会话异常终止或取消时清理残留状态 */
 	abortSessionCalls(agySessionId: string, reason = "Cancelled"): void {
+		this.clearPendingQuestionsForSession(agySessionId);
 		for (const [id, state] of Array.from(this.calls.entries())) {
 			if (state.agySessionId !== agySessionId) continue;
 			state.completed = true;
@@ -1269,11 +1437,25 @@ export class AgyTurnMirrorBroker {
 
 			const selectedLabel = await uiCtx.ui.select(promptTitle, labels, { signal });
 			if (!selectedLabel) {
+				if (isUserInput && callState) {
+					callState.questions = [makeQuestionAnswer(promptTitle, [], "cancelled")];
+					callState.questionsFinalized = true;
+					if (callState.onUpdate && !callState.completed) {
+						callState.onUpdate(this.buildToolResult(callState));
+					}
+				}
 				return { outcome: { outcome: "cancelled" } };
 			}
 
 			const chosen = optionByLabel.get(selectedLabel);
 			if (!chosen) return { outcome: { outcome: "cancelled" } };
+			if (isUserInput && callState) {
+				callState.questions = [makeQuestionAnswer(promptTitle, [selectedLabel], "answered")];
+				callState.questionsFinalized = true;
+				if (callState.onUpdate && !callState.completed) {
+					callState.onUpdate(this.buildToolResult(callState));
+				}
+			}
 			return {
 				outcome: {
 					outcome: "selected",
@@ -1297,21 +1479,76 @@ export class AgyTurnMirrorBroker {
 			if (signal?.aborted) {
 				return { action: "cancel" };
 			}
+
+			let activeQuestionCall: TrackedMirrorCallState | undefined;
+			const recordedQuestions: AgyQuestionAnswer[] = [];
+			const syncQuestionsLive = (finalize: boolean): void => {
+				if (recordedQuestions.length === 0) return;
+				if (!activeQuestionCall || activeQuestionCall.completed) {
+					activeQuestionCall = this.findActiveQuestionCall(params.sessionId, params.toolCallId);
+				}
+				const snapshot = recordedQuestions.map((entry) => ({
+					...entry,
+					answers: [...entry.answers],
+				}));
+				if (activeQuestionCall) {
+					activeQuestionCall.questions = snapshot;
+					if (finalize) {
+						activeQuestionCall.questionsFinalized = true;
+					}
+					if (activeQuestionCall.onUpdate && !activeQuestionCall.completed) {
+						activeQuestionCall.onUpdate(this.buildToolResult(activeQuestionCall));
+					}
+				} else if (finalize && (params.toolCallId || params.sessionId)) {
+					this.enqueuePendingQuestions(params.sessionId, params.toolCallId, snapshot);
+				}
+			};
+			const cancelWithRecorded = (cancelledPromptTitle: string): AcpElicitationCreateResult => {
+				for (let idx = 0; idx < recordedQuestions.length; idx++) {
+					recordedQuestions[idx] = {
+						question: recordedQuestions[idx].question,
+						answers: [],
+						status: "cancelled",
+					};
+				}
+				recordedQuestions.push(makeQuestionAnswer(cancelledPromptTitle, [], "cancelled"));
+				syncQuestionsLive(true);
+				return { action: "cancel" };
+			};
+
 			if (params.mode === "url" && params.url) {
+				const urlPrompt = params.message || "Confirm external authorization";
 				const confirmed = await uiCtx.ui.confirm(
-					params.message || "Confirm external authorization",
+					urlPrompt,
 					`Confirm once you have completed this step: ${params.url}`,
 					{ signal },
 				);
+				recordedQuestions.push(
+					makeQuestionAnswer(
+						urlPrompt,
+						confirmed ? ["Confirmed"] : [],
+						confirmed ? "answered" : "declined",
+					),
+				);
+				syncQuestionsLive(true);
 				return { action: confirmed ? "accept" : "decline" };
 			}
 
 			const props = params.requestedSchema?.properties;
 			if (!props || Object.keys(props).length === 0) {
-				const answer = await uiCtx.ui.input(params.message || "Your answer", undefined, { signal });
+				const freePrompt = params.message || "Your answer";
+				const answer = await uiCtx.ui.input(freePrompt, undefined, { signal });
 				if (answer === undefined) {
-					return { action: "cancel" };
+					return cancelWithRecorded(freePrompt);
 				}
+				recordedQuestions.push(
+					makeQuestionAnswer(
+						freePrompt,
+						answer.trim().length > 0 ? [answer] : [],
+						answer.trim().length > 0 ? "answered" : "skipped",
+					),
+				);
+				syncQuestionsLive(true);
 				return {
 					action: "accept",
 					content: { response: answer },
@@ -1324,12 +1561,15 @@ export class AgyTurnMirrorBroker {
 					: [],
 			);
 
-			// Pair optional single-choice `<id>` fields with optional `<id>__other` / `<id>_other` string fields.
+			// Pair single-choice (optional) and multi-choice fields with optional `<id>__other` / `<id>_other`
+			// string fields so answering a question never pops up a redundant second "Other" prompt.
 			const companions = new Map<string, string>();
-			const propEntries = Object.entries(props);
+			const propEntries = orderElicitationEntries(Object.entries(props));
 			for (const [key, propSchema] of propEntries) {
-				if (required.has(key)) continue;
-				if (!extractSingleChoiceOptions(propSchema)) continue;
+				const isMultiChoice = extractMultiChoiceOptions(propSchema) !== undefined;
+				const isSingleChoice = !isMultiChoice && extractSingleChoiceOptions(propSchema) !== undefined;
+				if (!isMultiChoice && !isSingleChoice) continue;
+				if (isSingleChoice && required.has(key)) continue;
 				const companionId = [`${key}__other`, `${key}_other`].find((candidate) => {
 					if (!Object.hasOwn(props, candidate) || required.has(candidate)) return false;
 					return isPlainTextField(props[candidate]);
@@ -1349,6 +1589,7 @@ export class AgyTurnMirrorBroker {
 
 				const multiOptions = extractMultiChoiceOptions(propSchema);
 				if (multiOptions) {
+					const companionId = companions.get(key);
 					const minItems =
 						typeof propSchema.minItems === "number" &&
 						Number.isFinite(propSchema.minItems) &&
@@ -1363,7 +1604,7 @@ export class AgyTurnMirrorBroker {
 							: Infinity;
 
 					if (maxItems === 0 || minItems > maxItems || minItems > multiOptions.length) {
-						if (isRequired) return { action: "cancel" };
+						if (isRequired) return cancelWithRecorded(promptTitle);
 						continue;
 					}
 
@@ -1376,6 +1617,7 @@ export class AgyTurnMirrorBroker {
 						}
 					}
 
+					let customOtherValue: string | undefined;
 					const canSkip = !isRequired || minItems === 0;
 					const loopTitle = `${promptTitle}${formatMultiSelectHint(minItems, maxItems)}`;
 					let cancelledForm = false;
@@ -1383,30 +1625,51 @@ export class AgyTurnMirrorBroker {
 					while (true) {
 						type MultiSelectAction =
 							| { kind: "toggle"; index: number }
+							| { kind: "other" }
 							| { kind: "done" }
 							| { kind: "skip" };
 						const actionByLabel = new Map<string, MultiSelectAction>();
 						const menuLabels: string[] = [];
+						const usedLabels = new Set<string>();
 
 						for (let idx = 0; idx < multiOptions.length; idx++) {
 							const itemLabel = `${selected.has(idx) ? "[x]" : "[ ]"} ${multiOptions[idx].label}`;
 							menuLabels.push(itemLabel);
+							usedLabels.add(itemLabel);
 							actionByLabel.set(itemLabel, { kind: "toggle", index: idx });
 						}
 
-						const doneLabel = `Done (${selected.size} selected)`;
+						if (companionId !== undefined) {
+							const baseOtherLabel =
+								customOtherValue !== undefined
+									? `[x] Other: ${boundHeadText(toSingleLine(customOtherValue), OPTION_LABEL_LIMIT)}`
+									: "[ ] Other (enter custom text)";
+							const otherItemLabel = uniqueMenuLabel(baseOtherLabel, usedLabels);
+							menuLabels.push(otherItemLabel);
+							usedLabels.add(otherItemLabel);
+							actionByLabel.set(otherItemLabel, { kind: "other" });
+						}
+
+						const totalSelected = selected.size + (customOtherValue !== undefined ? 1 : 0);
+						const doneLabel = uniqueMenuLabel(`Done (${totalSelected} selected)`, usedLabels);
 						menuLabels.push(doneLabel);
+						usedLabels.add(doneLabel);
 						actionByLabel.set(doneLabel, { kind: "done" });
 
 						if (canSkip) {
-							menuLabels.push("Skip");
-							actionByLabel.set("Skip", { kind: "skip" });
+							const skipLabel = uniqueMenuLabel("Skip", usedLabels);
+							menuLabels.push(skipLabel);
+							usedLabels.add(skipLabel);
+							actionByLabel.set(skipLabel, { kind: "skip" });
 						}
 
 						const picked = await uiCtx.ui.select(loopTitle, menuLabels, { signal });
 						if (picked === undefined) {
 							if (signal?.aborted || isRequired || isSingleFieldForm) {
 								cancelledForm = true;
+							} else {
+								recordedQuestions.push(makeQuestionAnswer(promptTitle, [], "skipped"));
+								syncQuestionsLive(false);
 							}
 							break;
 						}
@@ -1415,29 +1678,64 @@ export class AgyTurnMirrorBroker {
 						if (!action) {
 							if (isRequired || isSingleFieldForm) {
 								cancelledForm = true;
+							} else {
+								recordedQuestions.push(makeQuestionAnswer(promptTitle, [], "skipped"));
+								syncQuestionsLive(false);
 							}
 							break;
+						}
+
+						if (action.kind === "other") {
+							const companionSchema = companionId ? props[companionId] : undefined;
+							const companionHeading = companionSchema?.title?.trim() || "Other";
+							const otherPrompt = `${promptTitle} — ${companionHeading}`;
+							const initialValue =
+								customOtherValue ??
+								(companionSchema?.default !== undefined ? String(companionSchema.default) : undefined);
+							const entered = await uiCtx.ui.input(otherPrompt, initialValue, { signal });
+							if (entered === undefined) {
+								if (signal?.aborted) {
+									cancelledForm = true;
+									break;
+								}
+								continue;
+							}
+							customOtherValue = entered.trim().length > 0 ? entered : undefined;
+							continue;
 						}
 
 						if (action.kind === "skip") {
 							if (isRequired && minItems === 0) {
 								contentEntries.push([key, []]);
 							}
+							recordedQuestions.push(makeQuestionAnswer(promptTitle, [], "skipped"));
+							syncQuestionsLive(false);
 							break;
 						}
 
 						if (action.kind === "done") {
-							if (selected.size < minItems) {
+							const customOnlyOptional =
+								!isRequired && selected.size === 0 && customOtherValue !== undefined;
+							if (!customOnlyOptional && selected.size < minItems) {
 								uiCtx.ui.notify?.(
 									`Select at least ${minItems} ${minItems === 1 ? "option" : "options"}.`,
 									"warning",
 								);
 								continue;
 							}
-							const values = multiOptions
-								.filter((_, idx) => selected.has(idx))
-								.map((opt) => opt.value);
-							contentEntries.push([key, values]);
+							const selectedOptions = multiOptions.filter((_, idx) => selected.has(idx));
+							if (!customOnlyOptional) {
+								contentEntries.push([key, selectedOptions.map((opt) => opt.value)]);
+							}
+							if (companionId !== undefined && customOtherValue !== undefined) {
+								contentEntries.push([companionId, customOtherValue]);
+							}
+							const answerLabels = selectedOptions.map((opt) => opt.label);
+							if (customOtherValue !== undefined) {
+								answerLabels.push(customOtherValue);
+							}
+							recordedQuestions.push(makeQuestionAnswer(promptTitle, answerLabels, "answered"));
+							syncQuestionsLive(false);
 							break;
 						}
 
@@ -1454,7 +1752,7 @@ export class AgyTurnMirrorBroker {
 					}
 
 					if (cancelledForm) {
-						return { action: "cancel" };
+						return cancelWithRecorded(promptTitle);
 					}
 					continue;
 				}
@@ -1488,12 +1786,16 @@ export class AgyTurnMirrorBroker {
 					const picked = await uiCtx.ui.select(promptTitle, displayChoices, { signal });
 					if (picked === undefined) {
 						if (signal?.aborted || isRequired || isSingleFieldForm) {
-							return { action: "cancel" };
+							return cancelWithRecorded(promptTitle);
 						}
+						recordedQuestions.push(makeQuestionAnswer(promptTitle, [], "skipped"));
+						syncQuestionsLive(false);
 						continue;
 					}
 
 					if (skipLabel !== undefined && picked === skipLabel) {
+						recordedQuestions.push(makeQuestionAnswer(promptTitle, [], "skipped"));
+						syncQuestionsLive(false);
 						continue;
 					}
 
@@ -1508,18 +1810,28 @@ export class AgyTurnMirrorBroker {
 						);
 						if (customValue === undefined) {
 							if (signal?.aborted || isSingleFieldForm) {
-								return { action: "cancel" };
+								return cancelWithRecorded(promptTitle);
 							}
+							recordedQuestions.push(makeQuestionAnswer(promptTitle, [], "skipped"));
+							syncQuestionsLive(false);
 							continue;
 						}
 						if (customValue.trim().length > 0) {
 							contentEntries.push([companionId, customValue]);
+							recordedQuestions.push(makeQuestionAnswer(promptTitle, [customValue], "answered"));
+						} else {
+							recordedQuestions.push(makeQuestionAnswer(promptTitle, [], "skipped"));
 						}
+						syncQuestionsLive(false);
 						continue;
 					}
 
 					const matched = optionByLabel.get(picked);
 					contentEntries.push([key, matched ? matched.value : picked]);
+					recordedQuestions.push(
+						makeQuestionAnswer(promptTitle, [matched ? matched.label : picked], "answered"),
+					);
+					syncQuestionsLive(false);
 					continue;
 				}
 
@@ -1528,14 +1840,20 @@ export class AgyTurnMirrorBroker {
 					const picked = await uiCtx.ui.select(promptTitle, boolChoices, { signal });
 					if (picked === undefined) {
 						if (signal?.aborted || isRequired || isSingleFieldForm) {
-							return { action: "cancel" };
+							return cancelWithRecorded(promptTitle);
 						}
+						recordedQuestions.push(makeQuestionAnswer(promptTitle, [], "skipped"));
+						syncQuestionsLive(false);
 						continue;
 					}
 					if (!isRequired && picked === "(Skip)") {
+						recordedQuestions.push(makeQuestionAnswer(promptTitle, [], "skipped"));
+						syncQuestionsLive(false);
 						continue;
 					}
 					contentEntries.push([key, picked === "Yes"]);
+					recordedQuestions.push(makeQuestionAnswer(promptTitle, [picked], "answered"));
+					syncQuestionsLive(false);
 					continue;
 				}
 
@@ -1546,29 +1864,44 @@ export class AgyTurnMirrorBroker {
 				);
 				if (rawInput === undefined) {
 					if (signal?.aborted || isRequired || isSingleFieldForm) {
-						return { action: "cancel" };
+						return cancelWithRecorded(promptTitle);
 					}
+					recordedQuestions.push(makeQuestionAnswer(promptTitle, [], "skipped"));
+					syncQuestionsLive(false);
 					continue;
 				}
 
 				if (propSchema.type === "number" || propSchema.type === "integer") {
 					const trimmed = rawInput.trim();
 					if (trimmed.length === 0) {
-						if (!isRequired) continue;
-						return { action: "cancel" };
+						if (!isRequired) {
+							recordedQuestions.push(makeQuestionAnswer(promptTitle, [], "skipped"));
+							syncQuestionsLive(false);
+							continue;
+						}
+						return cancelWithRecorded(promptTitle);
 					}
 					const num = Number(trimmed);
 					const validNumber =
 						propSchema.type === "integer" ? Number.isInteger(num) : Number.isFinite(num);
 					contentEntries.push([key, validNumber ? num : rawInput]);
+					recordedQuestions.push(
+						makeQuestionAnswer(promptTitle, [validNumber ? String(num) : rawInput], "answered"),
+					);
+					syncQuestionsLive(false);
 				} else {
 					if (!isRequired && rawInput.trim().length === 0) {
+						recordedQuestions.push(makeQuestionAnswer(promptTitle, [], "skipped"));
+						syncQuestionsLive(false);
 						continue;
 					}
 					contentEntries.push([key, rawInput]);
+					recordedQuestions.push(makeQuestionAnswer(promptTitle, [rawInput], "answered"));
+					syncQuestionsLive(false);
 				}
 			}
 
+			syncQuestionsLive(true);
 			return {
 				action: "accept",
 				content: Object.fromEntries(contentEntries),
@@ -1582,6 +1915,9 @@ export class AgyTurnMirrorBroker {
 		let content = [...state.contentBlocks];
 		if (content.length === 0 && state.rawOutputText) {
 			content = [{ type: "text", text: state.rawOutputText }];
+		}
+		if (content.length === 0 && state.questions && state.questions.length > 0) {
+			content = [{ type: "text", text: formatQuestionAnswersText(state.questions) }];
 		}
 		if (content.length === 0 && state.diffs.length > 0) {
 			content = [
@@ -1620,6 +1956,7 @@ export class AgyTurnMirrorBroker {
 				query: state.query,
 				agentRole: state.agentRole,
 				diffs: state.diffs.length > 0 ? state.diffs : undefined,
+				questions: state.questions && state.questions.length > 0 ? state.questions : undefined,
 				status: state.status,
 			},
 		};

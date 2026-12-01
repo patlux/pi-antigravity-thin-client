@@ -465,6 +465,7 @@ export interface AcpElicitationArrayItemsSchema {
 	type?: string;
 	enum?: string[];
 	anyOf?: AcpElicitationTitledOption[];
+	oneOf?: AcpElicitationTitledOption[];
 }
 
 export interface AcpElicitationPropertySchema {
@@ -474,6 +475,7 @@ export interface AcpElicitationPropertySchema {
 	enum?: string[];
 	enumNames?: string[];
 	oneOf?: AcpElicitationTitledOption[];
+	anyOf?: AcpElicitationTitledOption[];
 	items?: AcpElicitationArrayItemsSchema;
 	minItems?: number;
 	maxItems?: number;
@@ -482,6 +484,7 @@ export interface AcpElicitationPropertySchema {
 
 export interface AcpElicitationCreateParams {
 	sessionId?: string;
+	toolCallId?: string;
 	mode?: "form" | "url" | string;
 	message: string;
 	url?: string;

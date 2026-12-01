@@ -1,13 +1,23 @@
 import * as assert from "node:assert/strict";
 import * as os from "node:os";
 import { describe, it } from "node:test";
-import type { ExtensionContext, ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
+import type {
+	AgentToolResult,
+	ExtensionContext,
+	ExtensionUIContext,
+	Theme,
+} from "@earendil-works/pi-coding-agent";
 import { AgyTurnMirrorBroker, classifyAgyToolCall } from "../src/tools/agy-mirror-tools.ts";
-import { getMirrorToolRenderers } from "../src/tools/agy-renderers.ts";
+import {
+	type AgyMirrorToolDetails,
+	getMirrorToolRenderers,
+} from "../src/tools/agy-renderers.ts";
 import { interactiveContext } from "./human-input.ts";
 
 type RenderCallFn = NonNullable<ReturnType<typeof getMirrorToolRenderers>["renderCall"]>;
 type RenderCallContext = Parameters<RenderCallFn>[2];
+type RenderResultFn = NonNullable<ReturnType<typeof getMirrorToolRenderers>["renderResult"]>;
+type RenderResultContext = Parameters<RenderResultFn>[3];
 
 function makeUiContext(
 	ui: Partial<ExtensionUIContext>,
@@ -69,6 +79,34 @@ function makeRenderCallContext(cwd = os.tmpdir()): RenderCallContext {
 	const isCtx = (value: object): value is RenderCallContext => "cwd" in value && "keyHint" in value;
 	if (!isCtx(stub)) {
 		throw new Error("invalid render call context stub");
+	}
+	return stub;
+}
+
+function makeRenderResultContext(
+	opts: { cwd?: string; isError?: boolean } = {},
+): RenderResultContext {
+	const stub = {
+		args: {},
+		toolCallId: "tc-render-result",
+		invalidate() {},
+		lastComponent: undefined,
+		state: {},
+		cwd: opts.cwd ?? os.tmpdir(),
+		executionStarted: true,
+		argsComplete: true,
+		isPartial: false,
+		expanded: false,
+		showImages: false,
+		isError: opts.isError ?? false,
+		keyHint(_kb: string, desc: string) {
+			return `<key:${desc}>`;
+		},
+	};
+	const isCtx = (value: object): value is RenderResultContext =>
+		"cwd" in value && "keyHint" in value;
+	if (!isCtx(stub)) {
+		throw new Error("invalid render result context stub");
 	}
 	return stub;
 }
@@ -569,26 +607,92 @@ describe("complete elicitation/create form support", () => {
 		assert.equal("q2" in (res.content ?? {}), false);
 	});
 
-	it("keeps companion __other separate for multi-select fields", async () => {
+	it("folds companion _other / __other into multi-select menus without a follow-up Other prompt", async () => {
 		const broker = new AgyTurnMirrorBroker();
+
+		// 1. Selecting predefined option(s) + Done must NOT open any follow-up text prompt.
 		let selectStep = 0;
 		const selectScript = ["[ ] Postgres", "Done (1 selected)"];
 		let inputCalls = 0;
+		const seenMenus: string[][] = [];
+		const seenTitles: string[] = [];
 
 		broker.setFallbackUiContext(
 			makeUiContext({
-				async select() {
+				async select(title, options) {
+					seenTitles.push(title);
+					seenMenus.push([...options]);
 					return selectScript[selectStep++];
 				},
 				async input() {
 					inputCalls++;
-					return "SQLite";
+					return "should-not-run";
 				},
 			}),
 		);
 
-		const res = await broker.handleElicitationRequest({
-			sessionId: "sess-multi-companion",
+		const resNoOther = await broker.handleElicitationRequest({
+			sessionId: "sess-multi-companion-none",
+			mode: "form",
+			message: "The agent has a question.",
+			requestedSchema: {
+				type: "object",
+				properties: {
+					q1: {
+						type: "array",
+						title: "Databases?",
+						items: { anyOf: [{ const: "pg", title: "Postgres" }, { const: "my", title: "MySQL" }] },
+					},
+					q1_other: {
+						type: "string",
+						title: "Other",
+						description: "Optional free-form answer to: Databases?",
+					},
+				},
+			},
+		});
+
+		assert.equal(inputCalls, 0);
+		assert.deepEqual(seenTitles, ["Databases?", "Databases?"]);
+		assert.ok(seenMenus[0].includes("[ ] Other (enter custom text)"));
+		assert.deepEqual(resNoOther, {
+			action: "accept",
+			content: { q1: ["pg"] },
+		});
+
+		// 2. User can combine predefined options AND custom Other text, cancel Other input without
+		// losing toggled selections, and edit/clear custom Other text cleanly inside the loop.
+		let comboSelectStep = 0;
+		const comboMenus: string[][] = [];
+		const comboInputPrompts: string[] = [];
+		const comboSelectScript = [
+			"[ ] Postgres",
+			"[ ] Other (enter custom text)", // Escape inside input -> back to menu with Postgres still checked
+			"[ ] Other (enter custom text)", // Enter "SQLite"
+			"[x] Other: SQLite", // Edit to "DuckDB"
+			"Done (2 selected)",
+		];
+		let comboInputStep = 0;
+		const comboInputScript: Array<string | undefined> = [undefined, "SQLite", "DuckDB"];
+
+		broker.setFallbackUiContext(
+			makeUiContext({
+				async select(_title, options) {
+					comboMenus.push([...options]);
+					const next = comboSelectScript[comboSelectStep++];
+					assert.ok(next !== undefined, `unexpected select step ${comboSelectStep}`);
+					assert.ok(options.includes(next), `expected "${next}" in ${JSON.stringify(options)}`);
+					return next;
+				},
+				async input(title) {
+					comboInputPrompts.push(title);
+					return comboInputScript[comboInputStep++];
+				},
+			}),
+		);
+
+		const resCombined = await broker.handleElicitationRequest({
+			sessionId: "sess-multi-companion-combo",
 			mode: "form",
 			message: "Databases",
 			requestedSchema: {
@@ -604,11 +708,124 @@ describe("complete elicitation/create form support", () => {
 			},
 		});
 
-		assert.equal(inputCalls, 1);
-		assert.deepEqual(res, {
+		assert.equal(comboInputPrompts.length, 3);
+		assert.equal(comboInputPrompts[0], "Databases — Databases? — Other");
+		assert.ok(comboMenus[3].includes("[x] Postgres"));
+		assert.ok(comboMenus[3].includes("[x] Other: SQLite"));
+		assert.ok(comboMenus[4].includes("[x] Other: DuckDB"));
+		assert.deepEqual(resCombined, {
 			action: "accept",
-			content: { q0: ["Postgres"], q0__other: "SQLite" },
+			content: { q0: ["Postgres"], q0__other: "DuckDB" },
 		});
+
+		// 3. Optional multi-select answered ONLY with custom Other omits the array key.
+		let customOnlySelectStep = 0;
+		const customOnlyScript = ["[ ] Other (enter custom text)", "Done (1 selected)"];
+		broker.setFallbackUiContext(
+			makeUiContext({
+				async select(_title, options) {
+					const next = customOnlyScript[customOnlySelectStep++];
+					assert.ok(next !== undefined && options.includes(next));
+					return next;
+				},
+				async input() {
+					return "SQLite";
+				},
+			}),
+		);
+
+		const resCustomOnly = await broker.handleElicitationRequest({
+			sessionId: "sess-multi-companion-only-other",
+			mode: "form",
+			message: "The agent has a question.",
+			requestedSchema: {
+				type: "object",
+				properties: {
+					q1: {
+						type: "array",
+						title: "Databases?",
+						minItems: 1,
+						items: { oneOf: [{ const: "pg", title: "Postgres" }] },
+					},
+					q1_other: { type: "string", title: "Other" },
+				},
+			},
+		});
+
+		assert.deepEqual(resCustomOnly, {
+			action: "accept",
+			content: { q1_other: "SQLite" },
+		});
+		assert.equal("q1" in (resCustomOnly.content ?? {}), false);
+
+		// 4. Escape on a single multi-select with folded _other cancels the whole form cleanly.
+		let cancelInputCalls = 0;
+		broker.setFallbackUiContext(
+			makeUiContext({
+				async select() {
+					return undefined;
+				},
+				async input() {
+					cancelInputCalls++;
+					return "should-not-run";
+				},
+			}),
+		);
+
+		const resEsc = await broker.handleElicitationRequest({
+			sessionId: "sess-multi-companion-esc",
+			mode: "form",
+			message: "The agent has a question.",
+			requestedSchema: {
+				type: "object",
+				properties: {
+					q1: {
+						type: "array",
+						title: "Databases?",
+						items: { anyOf: [{ const: "pg", title: "Postgres" }] },
+					},
+					q1_other: { type: "string", title: "Other" },
+				},
+			},
+		});
+		assert.equal(cancelInputCalls, 0);
+		assert.deepEqual(resEsc, { action: "cancel" });
+
+		// 5. Required multi-select still folds an optional companion _other cleanly.
+		let reqStep = 0;
+		const reqScript = ["[ ] Postgres", "Done (1 selected)"];
+		let reqInputs = 0;
+		broker.setFallbackUiContext(
+			makeUiContext({
+				async select() {
+					return reqScript[reqStep++];
+				},
+				async input() {
+					reqInputs++;
+					return "unused";
+				},
+			}),
+		);
+		const resReqMulti = await broker.handleElicitationRequest({
+			sessionId: "sess-multi-req-companion",
+			mode: "form",
+			message: "The agent has a question.",
+			requestedSchema: {
+				type: "object",
+				properties: {
+					q1: {
+						type: "array",
+						title: "Required databases?",
+						minItems: 1,
+						items: { anyOf: [{ const: "pg", title: "Postgres" }] },
+					},
+					q1_other: { type: "string", title: "Other" },
+				},
+				required: ["q1"],
+			},
+		});
+		assert.equal(reqInputs, 0);
+		assert.deepEqual(resReqMulti, { action: "accept", content: { q1: ["pg"] } });
 	});
 
 	it("skips optional fields without cancelling the form, and cancels when a required field or single-field form is cancelled", async () => {
@@ -740,6 +957,20 @@ describe("complete elicitation/create form support", () => {
 		});
 
 		await broker.handleElicitationRequest({
+			sessionId: "sess-ask-sentence",
+			mode: "form",
+			message: "The agent has 2 questions.",
+			requestedSchema: {
+				type: "object",
+				properties: {
+					q1: { type: "string", title: "First question?", enum: ["A", "B"] },
+					q10: { type: "string", title: "Tenth question?", enum: ["C", "D"] },
+					q2: { type: "string", title: "Second question?", enum: ["E", "F"] },
+				},
+			},
+		});
+
+		await broker.handleElicitationRequest({
 			sessionId: "sess-desc",
 			mode: "form",
 			message: "Deploy settings",
@@ -754,6 +985,9 @@ describe("complete elicitation/create form support", () => {
 		assert.deepEqual(seenTitles, [
 			"Use strict mode?",
 			"Target runtime?",
+			"First question?",
+			"Second question?",
+			"Tenth question?",
 			"Deploy settings — Environment",
 		]);
 	});
@@ -833,6 +1067,303 @@ describe("complete elicitation/create form support", () => {
 		});
 		assert.equal(dialogOpened, false);
 		assert.deepEqual(abortedRes, { action: "cancel" });
+	});
+
+	it("records asked questions and answers onto the active ask_question mirror call live and on completion", async () => {
+		const broker = new AgyTurnMirrorBroker();
+		const updates: Array<AgentToolResult<AgyMirrorToolDetails>> = [];
+
+		let selectStep = 0;
+		const selectReplies = [
+			"PostgreSQL — Relational SQL", // Q1 single-select
+			"[ ] Backend", // Q2 multi-select toggle
+			"[ ] Other (enter custom text)", // Q2 add custom Other
+			"Done (2 selected)", // Q2 finish
+			"(Skip)", // Q3 skipped
+		];
+		broker.setFallbackUiContext(
+			makeUiContext({
+				async select(_title, options) {
+					const next = selectReplies[selectStep++];
+					assert.ok(next !== undefined && options.includes(next), `unexpected option ${next}`);
+					return next;
+				},
+				async input() {
+					return "Docs";
+				},
+			}),
+		);
+
+		broker.registerOrUpdateCall("sess-qa", {
+			toolCallId: "call-ask-1",
+			title: "Run ask_question",
+			kind: "other",
+			status: "in_progress",
+		});
+
+		const execPromise = broker.executeMirrorCall(
+			"call-ask-1",
+			undefined,
+			(partial) => {
+				updates.push(partial);
+			},
+			interactiveContext(os.tmpdir()),
+		);
+
+		const elicitRes = await broker.handleElicitationRequest({
+			sessionId: "sess-qa",
+			toolCallId: "call-ask-1",
+			mode: "form",
+			message: "The agent has 3 questions.",
+			requestedSchema: {
+				type: "object",
+				properties: {
+					q1: {
+						type: "string",
+						title: "Which database?",
+						oneOf: [
+							{ const: "pg", title: "PostgreSQL", description: "Relational SQL" },
+							{ const: "sqlite", title: "SQLite" },
+						],
+					},
+					q1_other: { type: "string", title: "Other" },
+					q2: {
+						type: "array",
+						title: "Which areas?",
+						items: {
+							anyOf: [
+								{ const: "be", title: "Backend" },
+								{ const: "fe", title: "Frontend" },
+							],
+						},
+					},
+					q2_other: { type: "string", title: "Other" },
+					q3: {
+						type: "string",
+						title: "Include benchmarks?",
+						enum: ["Yes", "No"],
+					},
+				},
+			},
+		});
+
+		assert.deepEqual(elicitRes, {
+			action: "accept",
+			content: { q1: "pg", q2: ["be"], q2_other: "Docs" },
+		});
+
+		// Live updates fired progressively after Q1, Q2, Q3, and finalization.
+		assert.ok(updates.length >= 3);
+		assert.deepEqual(updates[0].details.questions, [
+			{
+				question: "Which database?",
+				answers: ["PostgreSQL — Relational SQL"],
+				status: "answered",
+			},
+		]);
+
+		// agy completes ask_question with empty content (just like real agy acp 1.5.20).
+		broker.registerOrUpdateCall("sess-qa", {
+			toolCallId: "call-ask-1",
+			title: "Run ask_question",
+			kind: "other",
+			status: "completed",
+		});
+
+		const finalRes = await execPromise;
+		assert.deepEqual(finalRes.details.questions, [
+			{
+				question: "Which database?",
+				answers: ["PostgreSQL — Relational SQL"],
+				status: "answered",
+			},
+			{
+				question: "Which areas?",
+				answers: ["Backend", "Docs"],
+				status: "answered",
+			},
+			{
+				question: "Include benchmarks?",
+				answers: [],
+				status: "skipped",
+			},
+		]);
+		assert.deepEqual(finalRes.content, [
+			{
+				type: "text",
+				text: [
+					"Q1: Which database?",
+					"A1: PostgreSQL — Relational SQL",
+					"Q2: Which areas?",
+					"A2: Backend, Docs",
+					"Q3: Include benchmarks?",
+					"A3: (skipped)",
+				].join("\n"),
+			},
+		]);
+	});
+
+	it("attaches elicitation Q&A even when elicitation finishes before registerOrUpdateCall and clears stale entries between turns", async () => {
+		const broker = new AgyTurnMirrorBroker();
+		broker.setFallbackUiContext(
+			makeUiContext({
+				async select(_title, options) {
+					return options[0];
+				},
+			}),
+		);
+
+		// 1. Elicitation finishes before registerOrUpdateCall arrives (with toolCallId).
+		await broker.handleElicitationRequest({
+			sessionId: "sess-qa-ooo",
+			toolCallId: "call-ask-ooo",
+			mode: "form",
+			message: "The agent has a question.",
+			requestedSchema: {
+				type: "object",
+				properties: {
+					q1: { type: "string", title: "Proceed?", oneOf: [{ const: "yes", title: "Yes, go" }] },
+					q1_other: { type: "string", title: "Other" },
+				},
+			},
+		});
+
+		broker.registerOrUpdateCall("sess-qa-ooo", {
+			toolCallId: "call-ask-ooo",
+			title: "Run ask_question",
+			kind: "other",
+			status: "completed",
+		});
+
+		const res = await broker.executeMirrorCall(
+			"call-ask-ooo",
+			undefined,
+			undefined,
+			interactiveContext(os.tmpdir()),
+		);
+		assert.deepEqual(res.details.questions, [
+			{ question: "Proceed?", answers: ["Yes, go"], status: "answered" },
+		]);
+
+		// 2. Orphaned elicitation without a matching call is cleared on implicit turn completion
+		// and does not leak into a later ask_question call.
+		await broker.handleElicitationRequest({
+			sessionId: "sess-qa-ooo",
+			mode: "form",
+			message: "The agent has a question.",
+			requestedSchema: {
+				type: "object",
+				properties: {
+					q1: { type: "string", title: "Stale?", enum: ["Old"] },
+				},
+			},
+		});
+		broker.completePendingCallsImplicitly("sess-qa-ooo");
+
+		broker.registerOrUpdateCall("sess-qa-ooo", {
+			toolCallId: "call-ask-later",
+			title: "Run ask_question",
+			kind: "other",
+			status: "completed",
+		});
+		const laterRes = await broker.executeMirrorCall(
+			"call-ask-later",
+			undefined,
+			undefined,
+			interactiveContext(os.tmpdir()),
+		);
+		assert.equal(laterRes.details.questions, undefined);
+	});
+
+	it("marks cancelled elicitations as cancelled and records interaction_* permission answers", async () => {
+		const broker = new AgyTurnMirrorBroker();
+
+		// Cancel on Q2 (required) after answering Q1 -> whole form cancelled, nothing submitted.
+		let step = 0;
+		broker.setFallbackUiContext(
+			makeUiContext({
+				async select() {
+					step++;
+					return step === 1 ? "Yes" : undefined;
+				},
+			}),
+		);
+
+		broker.registerOrUpdateCall("sess-qa-cancel", {
+			toolCallId: "call-ask-cancel",
+			title: "Run ask_question",
+			kind: "other",
+			status: "in_progress",
+		});
+
+		const cancelRes = await broker.handleElicitationRequest({
+			sessionId: "sess-qa-cancel",
+			toolCallId: "call-ask-cancel",
+			mode: "form",
+			message: "The agent has 2 questions.",
+			requestedSchema: {
+				type: "object",
+				properties: {
+					q1: { type: "string", title: "Step 1?", enum: ["Yes", "No"] },
+					q2: { type: "string", title: "Step 2?", enum: ["A", "B"] },
+				},
+				required: ["q2"],
+			},
+		});
+		assert.deepEqual(cancelRes, { action: "cancel" });
+
+		broker.registerOrUpdateCall("sess-qa-cancel", {
+			toolCallId: "call-ask-cancel",
+			title: "Run ask_question",
+			kind: "other",
+			status: "completed",
+		});
+		const cancelToolRes = await broker.executeMirrorCall(
+			"call-ask-cancel",
+			undefined,
+			undefined,
+			interactiveContext(os.tmpdir()),
+		);
+		assert.deepEqual(cancelToolRes.details.questions, [
+			{ question: "Step 1?", answers: [], status: "cancelled" },
+			{ question: "Step 2?", answers: [], status: "cancelled" },
+		]);
+
+		// interaction_* user input attaches Q&A to its tracked mirror call.
+		broker.setFallbackUiContext(
+			makeUiContext({
+				async select(_title, options) {
+					return options[0];
+				},
+			}),
+		);
+		broker.registerOrUpdateCall("sess-qa-interaction", {
+			toolCallId: "interaction_abc",
+			title: "Ship release now?",
+			kind: "other",
+			status: "in_progress",
+		});
+		await broker.handlePermissionRequest({
+			sessionId: "sess-qa-interaction",
+			toolCall: { toolCallId: "interaction_abc", title: "Ship release now?" },
+			options: [
+				{ optionId: "yes", name: "Ship it" },
+				{ optionId: "no", name: "Wait" },
+			],
+		});
+		broker.registerOrUpdateCall("sess-qa-interaction", {
+			toolCallId: "interaction_abc",
+			status: "completed",
+		});
+		const interactionRes = await broker.executeMirrorCall(
+			"interaction_abc",
+			undefined,
+			undefined,
+			interactiveContext(os.tmpdir()),
+		);
+		assert.deepEqual(interactionRes.details.questions, [
+			{ question: "Ship release now?", answers: ["Ship it"], status: "answered" },
+		]);
 	});
 });
 
@@ -1002,6 +1533,10 @@ describe("native swarm tools, update_steps classification, renderers, and bounde
 				args: { tool: "update_steps", title: "Run update_steps" },
 				expected: "<toolTitle>**plan**</toolTitle> <accent>Update plan</accent>",
 			},
+			{
+				args: { tool: "ask_question", title: "Run ask_question" },
+				expected: "<toolTitle>**question**</toolTitle>",
+			},
 		];
 
 		for (const testCase of cases) {
@@ -1009,6 +1544,87 @@ describe("native swarm tools, update_steps classification, renderers, and bounde
 			const lines = rendered.render(200).map((line: string) => line.trimEnd());
 			assert.deepEqual(lines, [testCase.expected]);
 		}
+	});
+
+	it("renders asked questions and answers clearly in agy_tool renderResult (single, multi, statuses, expand hint)", () => {
+		const theme = makeTaggedTheme();
+		const renderResult = getMirrorToolRenderers("agy_tool").renderResult;
+		assert.ok(renderResult);
+		const ctx = makeRenderResultContext();
+
+		const single = renderResult(
+			{
+				content: [{ type: "text", text: "Q: Deploy now?\nA: Yes" }],
+				details: {
+					title: "Run ask_question",
+					questions: [{ question: "Deploy now?", answers: ["Yes"], status: "answered" }],
+				},
+			},
+			{ expanded: false, isPartial: false },
+			theme,
+			ctx,
+		);
+		assert.deepEqual(
+			single.render(200).map((line: string) => line.trimEnd()),
+			[
+				"<muted>Q:</muted> <toolOutput>Deploy now?</toolOutput>",
+				"<muted>A:</muted> <accent>Yes</accent>",
+			],
+		);
+
+		const multi = renderResult(
+			{
+				content: [],
+				details: {
+					title: "Run ask_question",
+					questions: [
+						{ question: "Targets?", answers: ["Backend", "Docs"], status: "answered" },
+						{ question: "Benchmarks?", answers: [], status: "skipped" },
+						{ question: "Confirm?", answers: [], status: "cancelled" },
+					],
+				},
+			},
+			{ expanded: false, isPartial: false },
+			theme,
+			ctx,
+		);
+		assert.deepEqual(
+			multi.render(200).map((line: string) => line.trimEnd()),
+			[
+				"<muted>Q1:</muted> <toolOutput>Targets?</toolOutput>",
+				"<muted>A1:</muted> <accent>Backend, Docs</accent>",
+				"<muted>Q2:</muted> <toolOutput>Benchmarks?</toolOutput>",
+				"<muted>A2:</muted> <dim>(skipped)</dim>",
+				"<muted>Q3:</muted> <toolOutput>Confirm?</toolOutput>",
+				"<muted>A3:</muted> <warning>(cancelled)</warning>",
+			],
+		);
+
+		const manyQuestions = Array.from({ length: 6 }, (_, idx) => ({
+			question: `Question ${idx + 1}?`,
+			answers: [`Answer ${idx + 1}`],
+			status: "answered" as const,
+		}));
+		const collapsedMany = renderResult(
+			{ content: [], details: { questions: manyQuestions } },
+			{ expanded: false, isPartial: false },
+			theme,
+			ctx,
+		)
+			.render(200)
+			.map((line: string) => line.trimEnd());
+		assert.equal(collapsedMany.length, 11);
+		assert.match(collapsedMany[10], /2 more lines.*<key:to expand>/);
+
+		const expandedMany = renderResult(
+			{ content: [], details: { questions: manyQuestions } },
+			{ expanded: true, isPartial: false },
+			theme,
+			ctx,
+		)
+			.render(200)
+			.map((line: string) => line.trimEnd());
+		assert.equal(expandedMany.length, 12);
 	});
 
 	it("preserves formatted swarm titles across follow-up updates without rawInput", async () => {
