@@ -28,8 +28,10 @@ import {
 	type AgyMirrorToolDetails,
 	type AgyMirrorToolName,
 	type AgyQuestionAnswer,
+	createQuestionProgressWidgetComponent,
 	formatQuestionAnswersText,
 	getMirrorToolRenderers,
+	QUESTION_PROGRESS_WIDGET_KEY,
 } from "./agy-renderers.ts";
 
 const MirrorToolParamsSchema = Type.Object(
@@ -1482,15 +1484,45 @@ export class AgyTurnMirrorBroker {
 
 			let activeQuestionCall: TrackedMirrorCallState | undefined;
 			const recordedQuestions: AgyQuestionAnswer[] = [];
+			const supportsProgressWidget = typeof uiCtx.ui.setWidget === "function";
+			let totalVisibleQuestions = 0;
+			let progressWidgetMounted = false;
+
+			const updateProgressWidget = (snapshot: readonly AgyQuestionAnswer[]): void => {
+				if (!supportsProgressWidget || totalVisibleQuestions <= 1 || snapshot.length === 0) return;
+				progressWidgetMounted = true;
+				uiCtx.ui.setWidget(
+					QUESTION_PROGRESS_WIDGET_KEY,
+					(_tui, theme) =>
+						createQuestionProgressWidgetComponent(snapshot, totalVisibleQuestions, theme),
+					{ placement: "aboveEditor" },
+				);
+			};
+
+			const clearProgressWidget = (): void => {
+				if (!progressWidgetMounted || !supportsProgressWidget) return;
+				progressWidgetMounted = false;
+				uiCtx.ui.setWidget(QUESTION_PROGRESS_WIDGET_KEY, undefined);
+			};
+
 			const syncQuestionsLive = (finalize: boolean): void => {
-				if (recordedQuestions.length === 0) return;
-				if (!activeQuestionCall || activeQuestionCall.completed) {
-					activeQuestionCall = this.findActiveQuestionCall(params.sessionId, params.toolCallId);
+				if (finalize) {
+					clearProgressWidget();
 				}
+				if (recordedQuestions.length === 0) return;
 				const snapshot = recordedQuestions.map((entry) => ({
 					...entry,
 					answers: [...entry.answers],
 				}));
+				if (!finalize && supportsProgressWidget && totalVisibleQuestions > 1) {
+					// Pin answered questions directly above the active multi-question dialog so they
+					// stay visible without duplicating partial entries in the transcript card.
+					updateProgressWidget(snapshot);
+					return;
+				}
+				if (!activeQuestionCall || activeQuestionCall.completed) {
+					activeQuestionCall = this.findActiveQuestionCall(params.sessionId, params.toolCallId);
+				}
 				if (activeQuestionCall) {
 					activeQuestionCall.questions = snapshot;
 					if (finalize) {
@@ -1515,6 +1547,8 @@ export class AgyTurnMirrorBroker {
 				syncQuestionsLive(true);
 				return { action: "cancel" };
 			};
+
+			const runElicitation = async (): Promise<AcpElicitationCreateResult> => {
 
 			if (params.mode === "url" && params.url) {
 				const urlPrompt = params.message || "Confirm external authorization";
@@ -1580,6 +1614,7 @@ export class AgyTurnMirrorBroker {
 			}
 			const foldedCompanions = new Set(companions.values());
 			const visibleEntries = propEntries.filter(([key]) => !foldedCompanions.has(key));
+			totalVisibleQuestions = visibleEntries.length;
 			const isSingleFieldForm = visibleEntries.length === 1;
 
 			const contentEntries: Array<[string, unknown]> = [];
@@ -1906,6 +1941,13 @@ export class AgyTurnMirrorBroker {
 				action: "accept",
 				content: Object.fromEntries(contentEntries),
 			};
+			};
+
+			try {
+				return await runElicitation();
+			} finally {
+				clearProgressWidget();
+			}
 		});
 	}
 

@@ -11,7 +11,7 @@ import {
 	type ToolRenderers,
 	type ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
-import { type Component, Text } from "@earendil-works/pi-tui";
+import { type Component, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { formatAgyModel } from "../ui/background-activity.ts";
 
 export const AGY_MIRROR_TOOL_NAMES = [
@@ -54,6 +54,9 @@ export interface AgyMirrorToolDetails {
 
 const COLLAPSED_PREVIEW_LINES = 10;
 const BASH_STREAMING_TAIL_LINES = 8;
+const MAX_PROGRESS_WIDGET_ENTRIES = 4;
+
+export const QUESTION_PROGRESS_WIDGET_KEY = "antigravity-question-progress";
 
 const SWARM_TOOL_DEFAULT_TITLES: Readonly<Record<string, string>> = {
 	swarm: "Manage swarm",
@@ -103,6 +106,50 @@ export function formatQuestionAnswersText(questions: readonly AgyQuestionAnswer[
 			return `${qLabel} ${question}\n${aLabel} ${formatQuestionAnswerValue(entry)}`;
 		})
 		.join("\n");
+}
+
+export function renderQuestionProgressLines(
+	answered: readonly AgyQuestionAnswer[],
+	totalQuestions: number,
+	theme: Theme,
+): string[] {
+	if (answered.length === 0) return [];
+	const total = Math.max(totalQuestions, answered.length);
+	const lines: string[] = [
+		` ${theme.fg("muted", theme.bold(`Answered (${answered.length}/${total})`))}`,
+	];
+	let startIndex = 0;
+	if (answered.length > MAX_PROGRESS_WIDGET_ENTRIES) {
+		const visibleCount = MAX_PROGRESS_WIDGET_ENTRIES - 1;
+		startIndex = answered.length - visibleCount;
+		lines.push(` ${theme.fg("dim", `... (${startIndex} earlier answered)`)}`);
+	}
+	for (let idx = startIndex; idx < answered.length; idx++) {
+		const entry = answered[idx];
+		const number = idx + 1;
+		const question = normalizeQaLine(entry.question);
+		const value = formatQuestionAnswerValue(entry);
+		const isSkipped = entry.status === "skipped" || value === "(no answer)";
+		const mark = isSkipped ? theme.fg("dim", "⊘") : theme.fg("success", "✓");
+		const styledValue = isSkipped ? theme.fg("dim", value) : theme.fg("accent", value);
+		lines.push(` ${mark} ${theme.fg("muted", `Q${number}:`)} ${theme.fg("toolOutput", question)}`);
+		lines.push(`   ${theme.fg("muted", `A${number}:`)} ${styledValue}`);
+	}
+	return lines;
+}
+
+export function createQuestionProgressWidgetComponent(
+	answered: readonly AgyQuestionAnswer[],
+	totalQuestions: number,
+	theme: Theme,
+): Component {
+	const renderedLines = renderQuestionProgressLines(answered, totalQuestions, theme);
+	return {
+		render(width: number): string[] {
+			return renderedLines.map((line) => truncateToWidth(line, width));
+		},
+		invalidate(): void {},
+	};
 }
 
 function extractResultText(result: AgentToolResult<AgyMirrorToolDetails>): string {

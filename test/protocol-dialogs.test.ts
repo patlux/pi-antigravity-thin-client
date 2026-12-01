@@ -11,6 +11,8 @@ import { AgyTurnMirrorBroker, classifyAgyToolCall } from "../src/tools/agy-mirro
 import {
 	type AgyMirrorToolDetails,
 	getMirrorToolRenderers,
+	QUESTION_PROGRESS_WIDGET_KEY,
+	renderQuestionProgressLines,
 } from "../src/tools/agy-renderers.ts";
 import { interactiveContext } from "./human-input.ts";
 
@@ -1364,6 +1366,174 @@ describe("complete elicitation/create form support", () => {
 		assert.deepEqual(interactionRes.details.questions, [
 			{ question: "Ship release now?", answers: ["Ship it"], status: "answered" },
 		]);
+	});
+
+	it("pins answered questions above the dialog via setWidget during multi-question forms and clears it afterwards", async () => {
+		const broker = new AgyTurnMirrorBroker();
+		const theme = makeTaggedTheme();
+		const widgetEvents: Array<{
+			key: string;
+			placement?: string;
+			lines?: readonly string[];
+		}> = [];
+		const updates: Array<AgentToolResult<AgyMirrorToolDetails>> = [];
+
+		let selectStep = 0;
+		const selectReplies = ["PostgreSQL", "(Skip)", "Yes"];
+		broker.setFallbackUiContext(
+			makeUiContext({
+				setWidget(key, content, options) {
+					if (content === undefined) {
+						widgetEvents.push({ key, placement: options?.placement, lines: undefined });
+						return;
+					}
+					if (Array.isArray(content)) {
+						widgetEvents.push({ key, placement: options?.placement, lines: content });
+						return;
+					}
+					const fakeTui = {
+						requestRender() {},
+					};
+					const isTui = (value: object): value is Parameters<typeof content>[0] =>
+						"requestRender" in value;
+					if (!isTui(fakeTui)) throw new Error("invalid tui stub");
+					const component = content(fakeTui, theme);
+					widgetEvents.push({
+						key,
+						placement: options?.placement,
+						lines: component.render(120),
+					});
+				},
+				async select() {
+					return selectReplies[selectStep++];
+				},
+			}),
+		);
+
+		// 1. Single-question form must not mount the multi-question progress widget.
+		await broker.handleElicitationRequest({
+			sessionId: "sess-widget-single",
+			mode: "form",
+			message: "The agent has a question.",
+			requestedSchema: {
+				type: "object",
+				properties: {
+					q1: { type: "string", title: "Single?", enum: ["PostgreSQL", "SQLite"] },
+					q1_other: { type: "string", title: "Other" },
+				},
+			},
+		});
+		assert.equal(widgetEvents.length, 0);
+
+		// 2. Three-question form pins Q1 above Q2, pins Q1+Q2 above Q3, and clears on finish.
+		selectStep = 0;
+		broker.registerOrUpdateCall("sess-widget-multi", {
+			toolCallId: "call-widget-multi",
+			title: "Run ask_question",
+			kind: "other",
+			status: "in_progress",
+		});
+		const execPromise = broker.executeMirrorCall(
+			"call-widget-multi",
+			undefined,
+			(partial) => updates.push(partial),
+			interactiveContext(os.tmpdir()),
+		);
+
+		await broker.handleElicitationRequest({
+			sessionId: "sess-widget-multi",
+			toolCallId: "call-widget-multi",
+			mode: "form",
+			message: "The agent has 3 questions.",
+			requestedSchema: {
+				type: "object",
+				properties: {
+					q1: { type: "string", title: "Database?", enum: ["PostgreSQL", "SQLite"] },
+					q2: { type: "string", title: "Cache?", enum: ["Redis", "None"] },
+					q3: { type: "boolean", title: "Run migrations?" },
+				},
+			},
+		});
+
+		// Widget updated after Q1, after Q2, after Q3, and cleared on finalize.
+		assert.equal(widgetEvents.length, 4);
+		assert.equal(widgetEvents[0].key, QUESTION_PROGRESS_WIDGET_KEY);
+		assert.equal(widgetEvents[0].placement, "aboveEditor");
+		assert.deepEqual(widgetEvents[0].lines, [
+			" <muted>**Answered (1/3)**</muted>",
+			" <success>✓</success> <muted>Q1:</muted> <toolOutput>Database?</toolOutput>",
+			"   <muted>A1:</muted> <accent>PostgreSQL</accent>",
+		]);
+		assert.deepEqual(widgetEvents[1].lines, [
+			" <muted>**Answered (2/3)**</muted>",
+			" <success>✓</success> <muted>Q1:</muted> <toolOutput>Database?</toolOutput>",
+			"   <muted>A1:</muted> <accent>PostgreSQL</accent>",
+			" <dim>⊘</dim> <muted>Q2:</muted> <toolOutput>Cache?</toolOutput>",
+			"   <muted>A2:</muted> <dim>(skipped)</dim>",
+		]);
+		assert.equal(widgetEvents[3].lines, undefined);
+		// Partial onUpdate did not duplicate mid-form entries while widget owned live display;
+		// finalized update delivered all 3 entries once.
+		assert.equal(updates.length, 1);
+		assert.equal(updates[0].details.questions?.length, 3);
+
+		broker.registerOrUpdateCall("sess-widget-multi", {
+			toolCallId: "call-widget-multi",
+			status: "completed",
+		});
+		const completed = await execPromise;
+		assert.equal(completed.details.questions?.length, 3);
+
+		// 3. Clearing also happens if a later question throws.
+		widgetEvents.length = 0;
+		let throwStep = 0;
+		broker.setFallbackUiContext(
+			makeUiContext({
+				setWidget(key, content, options) {
+					widgetEvents.push({
+						key,
+						placement: options?.placement,
+						lines: content === undefined ? undefined : ["shown"],
+					});
+				},
+				async select() {
+					throwStep++;
+					if (throwStep === 1) return "A";
+					throw new Error("boom");
+				},
+			}),
+		);
+		await assert.rejects(
+			() =>
+				broker.handleElicitationRequest({
+					sessionId: "sess-widget-err",
+					mode: "form",
+					message: "The agent has 2 questions.",
+					requestedSchema: {
+						type: "object",
+						properties: {
+							q1: { type: "string", title: "Q1?", enum: ["A", "B"] },
+							q2: { type: "string", title: "Q2?", enum: ["C", "D"] },
+						},
+					},
+				}),
+			/boom/,
+		);
+		assert.equal(widgetEvents.length, 2);
+		assert.equal(widgetEvents[1].lines, undefined);
+
+		// 4. Progress widget bounds long lists to keep total height compact.
+		const manyAnswered = Array.from({ length: 6 }, (_, idx) => ({
+			question: `Question ${idx + 1}?`,
+			answers: [`Answer ${idx + 1}`],
+			status: "answered" as const,
+		}));
+		const bounded = renderQuestionProgressLines(manyAnswered, 8, theme);
+		assert.equal(bounded.length, 8);
+		assert.equal(bounded[0], " <muted>**Answered (6/8)**</muted>");
+		assert.equal(bounded[1], " <dim>... (3 earlier answered)</dim>");
+		assert.match(bounded[2], /Q4:/);
+		assert.match(bounded[6], /Q6:/);
 	});
 });
 
