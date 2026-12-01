@@ -38,7 +38,6 @@ import {
 } from "../src/tools/agy-mirror-tools.ts";
 import { AUTONOMOUS_ENTRY_TYPE, isAutonomousEntryData } from "../src/ui/background-activity.ts";
 import { registerAntigravityCommands } from "../src/ui/commands.ts";
-import { typedByHuman } from "./human-input.ts";
 
 type CommandOptions = Omit<RegisteredCommand, "name" | "sourceInfo">;
 type EventHandler = (event: unknown, ctx: ExtensionContext) => unknown;
@@ -522,7 +521,6 @@ async function runOneCoordinatorTurn(
 	text: string,
 ): Promise<void> {
 	const msg: UserMessage = { role: "user", content: text, timestamp: Date.now() };
-	typedByHuman(coordinator.humanPromptGate, msg);
 	const tools = createAgyMirrorToolDefinitions(broker).map((t) => ({
 		name: t.name,
 		description: t.description,
@@ -1153,7 +1151,6 @@ describe("/agy sessions import fixes", () => {
 			coordinator.setActiveContext(resumedCtx.ctx);
 
 			const followUp: UserMessage = { role: "user", content: "continue here", timestamp: Date.now() };
-			typedByHuman(coordinator.humanPromptGate, followUp);
 			const mirrorTools = createAgyMirrorToolDefinitions(broker).map((t) => ({
 				name: t.name,
 				description: t.description,
@@ -1256,7 +1253,7 @@ describe("/agy sessions import fixes", () => {
 		}
 	});
 
-	it("drops trailing unanswered user messages so subsequent typed prompts pass HumanPromptGate and resume cleanly", async () => {
+	it("drops trailing unanswered user messages so subsequent prompts resume cleanly without re-sending them", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-import-trailing-"));
 		const geminiDir = path.join(root, ".gemini");
 		const callsLog = path.join(root, "calls.log");
@@ -1328,7 +1325,7 @@ describe("/agy sessions import fixes", () => {
 			assert.equal(importedAnchor.transcriptDigest, computeTranscriptDigest(importedMessages));
 			assert.match(cmdCtx1.ui.notes.at(-1)?.message ?? "", /skipped 1 unanswered trailing user message/);
 
-			// Now continue in the imported Pi session with a real human prompt: must pass HumanPromptGate & session/resume!
+			// Now continue in the imported Pi session with a follow-up prompt: must resume cleanly via session/resume!
 			const anchorCustomEntry: CustomEntry<AgySessionAnchor> = {
 				type: "custom",
 				id: "entry-trailing-anchor",
@@ -1345,7 +1342,6 @@ describe("/agy sessions import fixes", () => {
 			coordinator.setActiveContext(resumedCtx.ctx);
 
 			const nextUser: UserMessage = { role: "user", content: "Next real prompt", timestamp: Date.now() };
-			typedByHuman(coordinator.humanPromptGate, nextUser);
 			const mirrorTools = createAgyMirrorToolDefinitions(broker).map((t) => ({
 				name: t.name,
 				description: t.description,

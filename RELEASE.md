@@ -13,7 +13,7 @@ Both stable releases and prereleases must reference commits already in `main`. N
 
 Coding agents need explicit authorization before committing, pushing, tagging, publishing or changing remote settings. Updating documentation does not authorize a release. Confirm the intended version and channel: a `next` prerelease is a real public release, not a dry run.
 
-Never test a release, or anything else, by sending prompts to Antigravity from a script or an agent. See the thin-client rules in the [README](README.md).
+Never test a release, or anything else in this repository, against a real Antigravity backend from automated scripts or tests; always use the mock harness. See [README.md](README.md).
 
 If recovery cannot proceed safely, stop and report the run and version evidence, the checks you made, the blocker and the input you need. Do not bypass CI/OIDC or weaken checks.
 
@@ -153,8 +153,8 @@ git merge upstream/main
 ```
 
 - `README.md` and `CHANGELOG.md` belong to the fork. Take the upstream changes to them into `docs/upstream/README.zh-CN.md` and `docs/upstream/CHANGELOG.md` (which `make version` reads for the `Upstream base:` line).
-- Review every upstream change for anything that sends Antigravity content the user did not type, and neutralize it: prompts made up by the bridge ("Continue."), automatic retries or continuations, replayed or preloaded history, auxiliary requests, Pi MCP/skill/`AGENTS.md` bridges, writes to Antigravity's databases, other tool modes than `agy-tools`.
+- Review every upstream change for anything that turns Antigravity into a raw model proxy for Pi's agent loop or modifies its runtime state, and neutralize it: other tool modes than `agy-tools`, Pi MCP/skill/`AGENTS.md` bridges, writes to Antigravity's databases, replayed or preloaded history, stateless auxiliary inference requests, and synthetic prompts made up by the bridge ("Continue.").
 - Translate new Chinese interface texts from upstream to English; `test/interface-language.test.ts` fails until every string literal in `src/` is English. Comments may stay Chinese.
-- New upstream tests for disabled features get `{ skip: THIN_CLIENT_DISABLED }`; tests for features the fork keeps run with typed input (`test/human-input.ts`).
+- New upstream tests for disabled features get `{ skip: THIN_CLIENT_DISABLED }`; tests for features the fork keeps run against the mock harness (`test/human-input.ts` provides interactive UI stubs where needed).
 - `make verify` must pass with the thin-client tests unchanged. Add a regression test when an upstream change opens a new path to Antigravity.
 - Add a changeset for the upstream merge, then cut the new fork version with `make version` (which records the new upstream base from `docs/upstream/CHANGELOG.md`).

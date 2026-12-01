@@ -349,7 +349,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 			await invalidatePrevious;
 		}
 
-		// Only refresh a stale catalog in interactive UI sessions; headless runs must never spawn agy acp on startup.
+		// Only refresh a stale catalog in interactive UI sessions; headless runs should not spawn agy acp on startup unless an Antigravity turn actually runs.
 		if (ctx.hasUI) {
 			const diskCache = readCachedCatalog();
 			const isCacheStale =
@@ -361,17 +361,6 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 				backgroundRefreshController = new AbortController();
 				refreshAndReRegisterModels(ctx, backgroundRefreshController.signal).catch(() => {});
 			}
-		}
-	});
-
-	// Thin-client guard: remember which user messages the human typed in this session.
-	pi.on("input", (event) => {
-		coordinator.humanPromptGate.noteInput(event.source, event.text);
-	});
-
-	pi.on("message_start", (event) => {
-		if (event.message.role === "user") {
-			coordinator.humanPromptGate.noteUserMessage(event.message);
 		}
 	});
 

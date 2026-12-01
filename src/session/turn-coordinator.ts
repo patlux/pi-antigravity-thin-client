@@ -21,14 +21,13 @@ import {
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BRIDGE_AGENT_NAME, type AcpClientConnection, type AcpProcessManager } from "../acp/process-manager.ts";
 import { AcpUpdateTrace } from "../acp/update-trace.ts";
-import { HumanPromptGate, trailingUserMessages } from "../human-prompt-gate.ts";
 import {
 	AUXILIARY_REFUSED,
 	enforceThinClientPolicy,
-	HEADLESS_REFUSED,
 	NO_NEW_PROMPT_REFUSED,
 	RESUME_DIVERGED_REFUSED,
 	ThinClientPolicyError,
+	trailingUserMessages,
 } from "../thin-client-policy.ts";
 import {
 	type AcpAvailableModel,
@@ -466,8 +465,6 @@ export class TurnCoordinator {
 	private currentConfig: BridgeConfig;
 	private activeContext?: ExtensionContext;
 	private latestTier?: AcpTierInfo;
-	/** Fed by Pi's `input` and `message_start` events; see `HumanPromptGate`. */
-	readonly humanPromptGate = new HumanPromptGate();
 	/** Local `session/update` trace, enabled with `PI_AGY_TRACE`. */
 	readonly updateTrace = new AcpUpdateTrace();
 	private outOfTurnListener?: (agySessionId: string, update: AcpSessionUpdatePayload) => void;
@@ -1313,12 +1310,9 @@ export class TurnCoordinator {
 			primaryLedger && (primaryLedger.activePump || primaryLedger.parkedCalls.size > 0),
 		);
 
-		// Thin-client policy: interactive sessions only, no auxiliary requests.
-		if (!this.activeContext?.hasUI) {
-			throw new ThinClientPolicyError(HEADLESS_REFUSED);
-		}
-		// Pi's agent loop always declares the active (mirror) tools and keeps prompt
-		// caching on; one-off requests from compaction or extensions usually do neither.
+		// Thin-client policy: refuse stateless auxiliary inference requests (compaction,
+		// titles, recaps, toolless one-off completions). Pi's agent loop declares the
+		// active mirror tools and keeps prompt caching on; one-off requests usually do neither.
 		if (
 			isAuxiliarySingleTurnRequest(context, options, hasBusyPrimary) ||
 			getCurrentTools(context.messages).length === 0 ||
@@ -1335,9 +1329,8 @@ export class TurnCoordinator {
 		const toolsDigest = computeToolsFingerprint(hostMcpTools);
 		const visibleMessages = extractVisibleMessages(context.messages);
 
-		// Thin-client policy: no automated loops. Before any session work, every new
-		// user message must be typed by the human and not sent before; without one,
-		// only the continuation of a running agy turn (tool results) may pass.
+		// Thin-client policy: never make up a prompt when there is no new user message
+		// and no active Antigravity turn to continue.
 		const continuesActiveTurn = Boolean(
 			primaryLedger &&
 				primaryLedger.conn.isAlive &&
@@ -1349,7 +1342,9 @@ export class TurnCoordinator {
 		if (primaryLedger && !continuesActiveTurn) {
 			primaryLedger.lastPromptStartStepIdx = undefined;
 		}
-		this.humanPromptGate.authorize(trailingUserMessages(visibleMessages), continuesActiveTurn);
+		if (!continuesActiveTurn && trailingUserMessages(visibleMessages).length === 0) {
+			throw new ThinClientPolicyError(NO_NEW_PROMPT_REFUSED);
+		}
 
 		// 2. 优先检查活跃轮次续接（2a / 2b）：不因中途编辑 AGENTS.md / SKILL.md 改变 mountDigest 而跳过挂起结算导致死锁，
 		// 将规则挂载变更延后至下一新轮次生效。
@@ -3325,7 +3320,7 @@ export class TurnCoordinator {
 				const title = params.toolCall?.title ?? "Antigravity tool";
 				pump.permissionDeclined = canPrompt
 					? `Tool not approved: ${title}`
-					: `"${title}" needs approval. Try again in an interactive Pi session and approve it.`;
+					: `"${title}" needs approval. Try again in an interactive Pi session or allow it in Antigravity's execution mode / permission rules.`;
 			}
 			return result;
 		} finally {

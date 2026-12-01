@@ -305,7 +305,41 @@ async function main() {
 	check("7 sends only the typed prompt", () => assert.deepEqual(promptsSent(afterError), typedPrompt("after error restart iota")));
 	await quit(target);
 
-	check("only the typed prompts reached agy", () =>
+	// 8. Headless print mode (`pi -p`): works end-to-end and sends only the prompt text.
+	mark = calls().length;
+	const headless = spawnSync(
+		"pi",
+		[
+			"--offline", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-mcp",
+			"-e", extension, "--model", "antigravity/gemini-4-neon:high",
+			"-p", "headless question kappa",
+		],
+		{
+			cwd: env.work,
+			encoding: "utf8",
+			timeout: 30_000,
+			env: {
+				PATH: env.PATH,
+				HOME: env.home,
+				TERM: "dumb",
+				LANG: "en_US.UTF-8",
+				PI_CODING_AGENT_DIR: env.agentDir,
+				PI_SKIP_VERSION_CHECK: "1",
+				PI_TELEMETRY: "0",
+				PI_AGY_BIN: path.join(env.bin, "agy"),
+				PI_AGY_GEMINI_DIR: env.gemini,
+			},
+		},
+	);
+	check("8 pi -p succeeds headlessly and prints the answer", () => {
+		assert.ifError(headless.error);
+		assert.equal(headless.status, 0, `stderr:\n${headless.stderr}\nstdout:\n${headless.stdout}`);
+		assert.match(headless.stdout, /turn=1 heard: headless question kappa/);
+	});
+	check("8 pi -p sends only the prompt text", () =>
+		assert.deepEqual(promptsSent(mark), typedPrompt("headless question kappa")));
+
+	check("only the expected prompts reached agy", () =>
 		assert.deepEqual(promptsSent(0), [
 			...typedPrompt("first question alpha"),
 			...typedPrompt("second question beta"),
@@ -315,6 +349,7 @@ async function main() {
 			...typedPrompt("after stop eta"),
 			...typedPrompt("fail after a tool theta"),
 			...typedPrompt("after error restart iota"),
+			...typedPrompt("headless question kappa"),
 		]));
 }
 

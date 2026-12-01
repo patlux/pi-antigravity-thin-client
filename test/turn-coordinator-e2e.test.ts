@@ -24,7 +24,7 @@ import {
 	AgyTurnMirrorBroker,
 	createAgyMirrorToolDefinitions,
 } from "../src/tools/agy-mirror-tools.ts";
-import { interactiveContext, interactiveToolContext, typedByHuman } from "./human-input.ts";
+import { interactiveContext, interactiveToolContext } from "./human-input.ts";
 import { THIN_CLIENT_DISABLED } from "./thin-client-skip.ts";
 
 /**
@@ -1255,10 +1255,8 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		const tools = createAgyMirrorToolDefinitions(broker).map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }));
 		let choice: string | undefined;
 		let timestamp = 0;
-		// Thin client: every attempt is a new prompt typed by the human.
 		const run = (id: string) => {
 			const message: UserMessage = { role: "user", content: "TEST_TOOL_APPROVAL", timestamp: ++timestamp };
-			typedByHuman(coordinator.humanPromptGate, message);
 			return coordinator.streamSimple(TEST_MODEL, normalizeContext({ messages: [message], tools }), { sessionId: id }).result();
 		};
 		try {
@@ -1266,8 +1264,7 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 			coordinator.setActiveContext({ ...baseContext, hasUI: false } as unknown as ExtensionContext);
 			const headless = await run("headless");
 			assert.equal(headless.stopReason, "error");
-			// Thin client: headless use is refused before agy sees the request.
-			assert.match(headless.errorMessage ?? "", /refusing headless use/);
+			assert.match(headless.errorMessage ?? "", /needs approval/);
 
 			coordinator.setActiveContext({
 				...baseContext, hasUI: true, ui: { select: async () => choice, setStatus() {} },
@@ -1302,7 +1299,6 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		const prompts: unknown[] = [];
 		try {
 			const user: UserMessage = { role: "user", content: "FOLLOWUP_MSG:首条问题", timestamp: 1 };
-			typedByHuman(coordinator.humanPromptGate, user);
 			const result = await coordinator.streamSimple(TEST_MODEL, normalizeContext({
 				messages: [user], tools,
 			}), { onPayload: payload => { prompts.push(payload); } }).result();
@@ -1438,7 +1434,6 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		}));
 		try {
 			const firstUser: UserMessage = { role: "user", content: "FOLLOWUP_MSG:earlier question", timestamp: 1 };
-			typedByHuman(coordinator.humanPromptGate, firstUser);
 			const first = await coordinator.streamSimple(TEST_MODEL, normalizeContext({ messages: [firstUser], tools }), { sessionId }).result();
 			assert.equal(first.stopReason, "stop");
 			await coordinator.persistTurnAnchor([firstUser, first], sessionId);
@@ -1447,7 +1442,6 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 
 			const sent: string[] = [];
 			const nextUser: UserMessage = { role: "user", content: "FOLLOWUP_MSG:next question", timestamp: 2 };
-			typedByHuman(coordinator.humanPromptGate, nextUser);
 			const next = await coordinator.streamSimple(TEST_MODEL, normalizeContext({
 				messages: [firstUser, first, nextUser], tools,
 			}), { sessionId, onPayload: (payload) => { sent.push(JSON.stringify(payload)); } }).result();
@@ -1603,7 +1597,6 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 			},
 		} as unknown as ExtensionContext;
 		coord.setActiveContext(stubUiCtx);
-		typedByHuman(coord.humanPromptGate, { role: "user", content: "Update src/app.ts", timestamp: 1 });
 
 		try {
 			// 第 1 步：启动流，预期在原生 tool_call 处自动分片，产出 agy_edit 工具调用
@@ -1688,7 +1681,7 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		const pm = new AcpProcessManager();
 		const broker = new AgyTurnMirrorBroker();
 		const coord = new TurnCoordinator(createStubPiApi(), pm, broker, cfg);
-		// Thin-client fork: only interactive sessions with declared mirror tools are served.
+		// Thin-client fork: Pi's agent loop declares the active mirror tools in agy-tools mode.
 		coord.setActiveContext({
 			hasUI: true,
 			cwd: tmpRoot,
@@ -1699,8 +1692,6 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 			description: t.description,
 			parameters: t.parameters,
 		}));
-
-		typedByHuman(coord.humanPromptGate, { role: "user", content: "HANG_FOREVER", timestamp: 1 });
 
 		try {
 			const ac = new AbortController();
@@ -1733,7 +1724,7 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		}
 	});
 
-	it("thin client: sends agy exactly the typed text, without Pi's system prompt, rules or tools", async () => {
+	it("thin client: sends agy the exact prompt text without Pi's system prompt, rules or tools (interactive and headless)", async () => {
 		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-e2e-wire-"));
 		const cfg: BridgeConfig = {
 			...DEFAULT_BRIDGE_CONFIG,
@@ -1742,13 +1733,12 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		};
 		const broker = new AgyTurnMirrorBroker();
 		const coord = new TurnCoordinator(createStubPiApi(), new AcpProcessManager(), broker, cfg);
-		coord.setActiveContext(interactiveContext(tmpRoot));
 		const mirror = createAgyMirrorToolDefinitions(broker).map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }));
 		const tools = [...mirror, { name: "mcp__github__search_code", description: "PI_TOOL_MARKER", parameters: mirror[0].parameters }];
 		const sent: unknown[] = [];
 		try {
+			coord.setActiveContext(interactiveContext(tmpRoot));
 			const typed: UserMessage = { role: "user", content: "FOLLOWUP_MSG:hello agy", timestamp: 1 };
-			typedByHuman(coord.humanPromptGate, typed);
 			const result = await coord
 				.streamSimple(
 					TEST_MODEL,
@@ -1762,13 +1752,30 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 			assert.ok(payload && typeof payload === "object" && "prompt" in payload);
 			assert.deepEqual(payload.prompt, [{ type: "text", text: "FOLLOWUP_MSG:hello agy" }]);
 			assert.doesNotMatch(JSON.stringify(payload), /PI_SYSTEM_PROMPT_MARKER|PI_RULES_MARKER|PI_TOOL_MARKER|workspace_context/);
+
+			// Headless mode (pi -p, subagents, workflows, RPC) sends the same thin-client payload.
+			coord.setActiveContext({ hasUI: false, cwd: tmpRoot, ui: { setStatus() {} } } as unknown as ExtensionContext);
+			const headlessPrompt: UserMessage = { role: "user", content: "FOLLOWUP_MSG:hello headless", timestamp: 2 };
+			const headlessResult = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({ systemPrompt: "PI_SYSTEM_PROMPT_MARKER", messages: [headlessPrompt], tools }),
+					{ sessionId: "pi-sess-wire-headless", onPayload: (payload) => { sent.push(payload); return undefined; } },
+				)
+				.result();
+			assert.equal(headlessResult.stopReason, "stop", headlessResult.errorMessage);
+			assert.equal(sent.length, 2);
+			const headlessPayload = sent[1];
+			assert.ok(headlessPayload && typeof headlessPayload === "object" && "prompt" in headlessPayload);
+			assert.deepEqual(headlessPayload.prompt, [{ type: "text", text: "FOLLOWUP_MSG:hello headless" }]);
+			assert.doesNotMatch(JSON.stringify(headlessPayload), /PI_SYSTEM_PROMPT_MARKER|PI_TOOL_MARKER|workspace_context/);
 		} finally {
 			await coord.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		}
 	});
 
-	it("thin client: sends a typed prompt once and refuses Pi's automatic retry and automated prompts", async () => {
+	it("thin client: keeps quota exhaustion non-retryable, allows programmatic prompts, and refuses empty continuations", async () => {
 		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-e2e-gate-"));
 		const binPath = writeMockAgyExecutable(tmpRoot);
 		const cfg: BridgeConfig = {
@@ -1799,31 +1806,28 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 				.result();
 
 		try {
-			const typed: UserMessage = { role: "user", content: "QUOTA_EXHAUSTED_429", timestamp: 1 };
-			typedByHuman(coord.humanPromptGate, typed);
-
-			const first = await run([typed]);
+			const quotaPrompt: UserMessage = { role: "user", content: "QUOTA_EXHAUSTED_429", timestamp: 1 };
+			const first = await run([quotaPrompt]);
 			assert.equal(first.stopReason, "error");
 			assert.match(first.errorMessage ?? "", /quota exceeded \(429\)/);
 			assert.equal(isRetryableAssistantError(first), false, "Pi must not schedule a retry on an empty quota");
 			assert.equal(sentPrompts.length, 1);
 
-			// Pi's retry drops the failed attempt and asks again with the same context.
-			const retry = await run([typed]);
-			assert.equal(retry.stopReason, "error");
-			assert.match(retry.errorMessage ?? "", /refusing to send the same prompt again/);
-			assert.equal(isRetryableAssistantError(retry), false);
-			assert.equal(sentPrompts.length, 1, "a retry must not reach agy");
+			// Extension, /goal, RPC or subagent prompts reach agy directly without interactive input events.
+			const automated: UserMessage = { role: "user", content: "FOLLOWUP_MSG:Continue the goal.", timestamp: 2 };
+			const auto = await run([quotaPrompt, first, automated]);
+			assert.equal(auto.stopReason, "stop", auto.errorMessage);
+			assert.equal(sentPrompts.length, 2);
+			const secondPayload = sentPrompts[1];
+			assert.ok(secondPayload && typeof secondPayload === "object" && "prompt" in secondPayload);
+			assert.deepEqual(secondPayload.prompt, [{ type: "text", text: "FOLLOWUP_MSG:Continue the goal." }]);
 
-			// A goal continuation or extension message has no typed input behind it.
-			const automated: UserMessage = { role: "user", content: "Continue the goal.", timestamp: 2 };
-			coord.humanPromptGate.noteInput("extension", "Continue the goal.");
-			coord.humanPromptGate.noteUserMessage(automated);
-			const auto = await run([typed, retry, automated]);
-			assert.equal(auto.stopReason, "error");
-			assert.match(auto.errorMessage ?? "", /refusing a message you did not type/);
-			assert.equal(isRetryableAssistantError(auto), false);
-			assert.equal(sentPrompts.length, 1, "an automated prompt must not reach agy");
+			// Requests without a new user message must never fabricate "Continue.".
+			const emptyContinuation = await run([quotaPrompt, first, automated, auto]);
+			assert.equal(emptyContinuation.stopReason, "error");
+			assert.match(emptyContinuation.errorMessage ?? "", /refusing a request without a new prompt/);
+			assert.equal(isRetryableAssistantError(emptyContinuation), false);
+			assert.equal(sentPrompts.length, 2, "an empty continuation must not reach agy");
 		} finally {
 			await coord.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -1854,7 +1858,6 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 
 		try {
 			const first: UserMessage = { role: "user", content: "Update src/app.ts", timestamp: 1 };
-			typedByHuman(coord.humanPromptGate, first);
 			const msg1 = await coord.streamSimple(TEST_MODEL, normalizeContext({ messages: [first], tools }), { sessionId: "pi-sess-steer-a" }).result();
 			assert.equal(msg1.stopReason, "toolUse");
 			const call = msg1.content.find((c): c is ToolCall => c.type === "toolCall");
@@ -1865,7 +1868,6 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 
 			// Pi delivers the steering message after the tool result.
 			const steer: UserMessage = { role: "user", content: "STEER_REPLY", timestamp: 3 };
-			typedByHuman(coord.humanPromptGate, steer);
 			const msg2 = await coord
 				.streamSimple(
 					TEST_MODEL,
@@ -1920,7 +1922,6 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		const tools = createAgyMirrorToolDefinitions(broker).map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }));
 		try {
 			const prompt: UserMessage = { role: "user", content: "SPAWN_SELF_SUBAGENT", timestamp: 1 };
-			typedByHuman(coord.humanPromptGate, prompt);
 			const msg = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [prompt], tools }), { sessionId: "pi-sess-spawn", reasoning: "high" })
 				.result();
@@ -1959,7 +1960,6 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 
 		try {
 			const prompt: UserMessage = { role: "user", content: "WAKE_LATER", timestamp: 1 };
-			typedByHuman(coord.humanPromptGate, prompt);
 			const msg = await coord.streamSimple(TEST_MODEL, normalizeContext({ messages: [prompt], tools }), { sessionId: "pi-sess-wake" }).result();
 			assert.equal(msg.stopReason, "stop");
 			for (let i = 0; i < 50 && seen.length < 3; i++) {
@@ -2097,7 +2097,6 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		const sessionId = "backend-cancelled";
 		try {
 			const user: UserMessage = { role: "user", content: "AGY_STOP_CANCELLED", timestamp: 1 };
-			typedByHuman(coordinator.humanPromptGate, user);
 			const responses: number[] = [];
 			const cancelled = await coordinator.streamSimple(TEST_MODEL, normalizeContext({ messages: [user], tools }), {
 				sessionId,
@@ -2107,7 +2106,6 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 			assert.deepEqual(responses, [200, 499]);
 
 			const followUp: UserMessage = { role: "user", content: "FOLLOWUP_MSG:继续", timestamp: 2 };
-			typedByHuman(coordinator.humanPromptGate, followUp);
 			const next = await coordinator.streamSimple(TEST_MODEL, normalizeContext({ messages: [
 				user, cancelled, followUp,
 			], tools }), { sessionId }).result();
@@ -4029,7 +4027,6 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 			const firstUser: UserMessage = { role: "user", content: "FOLLOWUP_MSG:earlier question", timestamp: 1 };
 			let first;
 			try {
-				typedByHuman(firstProcess.coordinator.humanPromptGate, firstUser);
 				first = await firstProcess.coordinator.streamSimple(TEST_MODEL, normalizeContext({
 					messages: [firstUser], tools: firstProcess.tools,
 				}), { sessionId: piSessionId }).result();
@@ -4055,7 +4052,6 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 			const sent: unknown[] = [];
 			try {
 				const nextUser: UserMessage = { role: "user", content: "FOLLOWUP_MSG:next question", timestamp: 2 };
-				typedByHuman(secondProcess.coordinator.humanPromptGate, nextUser);
 				const next = await secondProcess.coordinator.streamSimple(TEST_MODEL, normalizeContext({
 					messages: [firstUser, first, nextUser], tools: secondProcess.tools,
 				}), { sessionId: piSessionId, onPayload: (payload) => { sent.push(payload); } }).result();
@@ -4195,8 +4191,6 @@ describe("idle release: stopping a quiet agy process", () => {
 					} finally { db.close(); }
 				},
 				turn: (messages, sent) => {
-					const last = messages[messages.length - 1];
-					if (last?.role === "user") typedByHuman(coordinator.humanPromptGate, last);
 					return coordinator.streamSimple(TEST_MODEL, normalizeContext({ messages, tools }), {
 						sessionId: piSessionId,
 						onPayload: (payload) => { sent?.push(payload); },

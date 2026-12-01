@@ -1,7 +1,7 @@
 {
   "name": "pi-antigravity-thin-client",
   "version": "0.4.0",
-  "description": "Use Google Antigravity (agy acp) in Pi as a thin client: Antigravity stays the agent, Pi shows its work, and only prompts you type reach it",
+  "description": "Use Google Antigravity (agy acp) in Pi as a thin client: Antigravity stays the agent and Pi shows its work, including background tasks and subagents",
   "license": "MIT",
   "author": "Patrick Wozniak",
   "contributors": [

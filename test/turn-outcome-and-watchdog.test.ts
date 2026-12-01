@@ -27,7 +27,7 @@ import {
 	AgyTurnMirrorBroker,
 	createAgyMirrorToolDefinitions,
 } from "../src/tools/agy-mirror-tools.ts";
-import { interactiveContext, typedByHuman } from "./human-input.ts";
+import { interactiveContext } from "./human-input.ts";
 
 const TEST_MODEL: Model<"antigravity-acp"> = {
 	id: "gemini-4-neon",
@@ -1095,7 +1095,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 		try {
 			const statuses: number[] = [];
 			const u1: UserMessage = { role: "user", content: "SQLITE_STEP17_QUOTA", timestamp: 1 };
-			typedByHuman(coord.humanPromptGate, u1);
 			const r1 = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1], tools }), {
 					sessionId: "pi-outcome-1",
@@ -1111,7 +1110,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 			assert.ok(statuses.includes(429), `expected telemetry status 429, got ${statuses.join(",")}`);
 
 			const u2: UserMessage = { role: "user", content: "STOP_REASON_REFUSAL", timestamp: 2 };
-			typedByHuman(coord.humanPromptGate, u2);
 			const r2 = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u2], tools }), {
 					sessionId: "pi-outcome-2",
@@ -1122,7 +1120,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 			assert.equal(isRetryableAssistantError(r2), false);
 
 			const u3: UserMessage = { role: "user", content: "SQLITE_STEP17_THINKING_SIG", timestamp: 3 };
-			typedByHuman(coord.humanPromptGate, u3);
 			const r3 = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u3], tools }), {
 					sessionId: "pi-outcome-3",
@@ -1133,7 +1130,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 			assert.equal(isRetryableAssistantError(r3), false);
 
 			const u4: UserMessage = { role: "user", content: "SQLITE_STEP17_INVALID_MEDIA", timestamp: 4 };
-			typedByHuman(coord.humanPromptGate, u4);
 			const r4 = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u4], tools }), {
 					sessionId: "pi-outcome-4",
@@ -1171,7 +1167,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 
 		try {
 			const u1: UserMessage = { role: "user", content: "INTERACTION_REJECT_ONCE", timestamp: 1 };
-			typedByHuman(coord.humanPromptGate, u1);
 			const r1 = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1], tools }), {
 					sessionId: "pi-interact-1",
@@ -1180,7 +1175,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 			assert.equal(r1.stopReason, "stop", `unexpected error: ${r1.errorMessage}`);
 
 			const u2: UserMessage = { role: "user", content: "TOOL_REJECT_ONCE", timestamp: 2 };
-			typedByHuman(coord.humanPromptGate, u2);
 			const r2 = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u2], tools }), {
 					sessionId: "pi-interact-2",
@@ -1253,7 +1247,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 
 		try {
 			const u1: UserMessage = { role: "user", content: "EMIT_CURRENT_MODE_PLAN", timestamp: 1 };
-			typedByHuman(coord.humanPromptGate, u1);
 			const statusBefore = statusBarUpdates;
 			const r1 = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1], tools }), {
@@ -1281,7 +1274,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 			// turn 2 must NOT send a redundant set_config_option for mode!
 			coord.setConfig({ ...cfg, agyExecutionMode: "plan" });
 			const u2: UserMessage = { role: "user", content: "SECOND_TURN_PLAN", timestamp: 2 };
-			typedByHuman(coord.humanPromptGate, u2);
 			const r2 = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1, r1, u2], tools }), {
 					sessionId: "pi-mode-sess",
@@ -1296,7 +1288,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 			// Switch config back to unsupported "auto" — warning must NOT spam again for the same session.
 			coord.setConfig({ ...cfg, agyExecutionMode: "auto" });
 			const u3: UserMessage = { role: "user", content: "THIRD_TURN_AUTO", timestamp: 3 };
-			typedByHuman(coord.humanPromptGate, u3);
 			const r3 = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1, r1, u2, r2, u3], tools }), {
 					sessionId: "pi-mode-sess",
@@ -1308,7 +1299,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 
 			// Once config_option_update advertises "auto", applyExecutionModeLive("auto") sends "auto".
 			const u4: UserMessage = { role: "user", content: "EMIT_CONFIG_ADD_AUTO", timestamp: 4 };
-			typedByHuman(coord.humanPromptGate, u4);
 			const r4 = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1, r1, u2, r2, u3, r3, u4], tools }), {
 					sessionId: "pi-mode-sess",
@@ -1372,7 +1362,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 
 		try {
 			const u1: UserMessage = { role: "user", content: "KEEP_AGY_SETTINGS_MODE", timestamp: 1 };
-			typedByHuman(coord.humanPromptGate, u1);
 			const r1 = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1], tools }), {
 					sessionId: "pi-inherit-mode",
@@ -1391,7 +1380,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 
 			coord.setConfig({ ...cfg, agyExecutionMode: "plan" });
 			const u2: UserMessage = { role: "user", content: "OVERRIDE_TO_PLAN", timestamp: 2 };
-			typedByHuman(coord.humanPromptGate, u2);
 			const r2 = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1, r1, u2], tools }), {
 					sessionId: "pi-inherit-mode",
@@ -1436,7 +1424,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 
 		try {
 			const u1: UserMessage = { role: "user", content: "EMIT_OUT_OF_TURN_USAGE", timestamp: 1 };
-			typedByHuman(coord.humanPromptGate, u1);
 			const r1 = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1], tools }), {
 					sessionId: "pi-oot-usage",
@@ -1495,7 +1482,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 		try {
 			// 1. Silent stall triggers watchdog, sends session/cancel, and fails cleanly (non-retryable).
 			const uStall: UserMessage = { role: "user", content: "SILENT_STALL", timestamp: 1 };
-			typedByHuman(coord.humanPromptGate, uStall);
 			const rStall = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uStall], tools }), {
 					sessionId: "pi-wd-stall",
@@ -1516,7 +1502,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 				content: "SILENT_STALL_WITH_SQLITE_ERROR",
 				timestamp: 2,
 			};
-			typedByHuman(coord.humanPromptGate, uSqlErr);
 			const rSqlErr = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uSqlErr], tools }), {
 					sessionId: "pi-wd-sql",
@@ -1528,7 +1513,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 
 			// 3. Open permission dialog pauses watchdog past timeout, then turn completes cleanly.
 			const uPerm: UserMessage = { role: "user", content: "DIALOG_PAUSE_PERMISSION", timestamp: 3 };
-			typedByHuman(coord.humanPromptGate, uPerm);
 			const rPerm = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uPerm], tools }), {
 					sessionId: "pi-wd-perm",
@@ -1542,7 +1526,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 				content: "DIALOG_PAUSE_ELICITATION",
 				timestamp: 4,
 			};
-			typedByHuman(coord.humanPromptGate, uElicit);
 			const rElicit = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uElicit], tools }), {
 					sessionId: "pi-wd-elicit",
@@ -1552,7 +1535,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 
 			// 5. Activity updates (usage_update, plan, agent_thought_chunk) reset watchdog past 2.5x timeout.
 			const uKeepAlive: UserMessage = { role: "user", content: "ACTIVITY_KEEPALIVE", timestamp: 5 };
-			typedByHuman(coord.humanPromptGate, uKeepAlive);
 			const rKeepAlive = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uKeepAlive], tools }), {
 					sessionId: "pi-wd-keepalive",
@@ -1587,7 +1569,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 		try {
 			// 1. Background command running > 2.5x watchdog timeout finishes cleanly without session/cancel.
 			const uBgCmd: UserMessage = { role: "user", content: "BACKGROUND_TASK_HOLD_THEN_COMPLETE", timestamp: 1 };
-			typedByHuman(coord.humanPromptGate, uBgCmd);
 			const rBgCmd = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uBgCmd], tools }), {
 					sessionId: "pi-wd-bg-cmd",
@@ -1604,7 +1585,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 
 			// 2. Background schedule timer (e.g. 22m timer) running > 2.5x timeout finishes cleanly.
 			const uBgTimer: UserMessage = { role: "user", content: "BACKGROUND_TIMER_HOLD_THEN_COMPLETE", timestamp: 2 };
-			typedByHuman(coord.humanPromptGate, uBgTimer);
 			const rBgTimer = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uBgTimer], tools }), {
 					sessionId: "pi-wd-bg-timer",
@@ -1621,7 +1601,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 
 			// 3. Background task finishes, then agy genuinely stalls: watchdog resumes and cancels after task completion.
 			const uPostStall: UserMessage = { role: "user", content: "BACKGROUND_TASK_ENDS_THEN_STALLS", timestamp: 3 };
-			typedByHuman(coord.humanPromptGate, uPostStall);
 			const postStallStart = Date.now();
 			const rPostStall = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uPostStall], tools }), {
@@ -1645,7 +1624,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 
 			// 4. SQLite step_type=17 error still surfaces promptly even when a background task is listed as running.
 			const uBgSqlErr: UserMessage = { role: "user", content: "BACKGROUND_TASK_WITH_SQLITE_ERROR", timestamp: 4 };
-			typedByHuman(coord.humanPromptGate, uBgSqlErr);
 			const rBgSqlErr = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uBgSqlErr], tools }), {
 					sessionId: "pi-wd-bg-sql",
@@ -1656,7 +1634,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 
 			// 5. IsDaemon: true tasks do NOT block fullyIdle, so a silent stall still triggers the watchdog.
 			const uDaemon: UserMessage = { role: "user", content: "DAEMON_TASK_STALL", timestamp: 5 };
-			typedByHuman(coord.humanPromptGate, uDaemon);
 			const rDaemon = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uDaemon], tools }), {
 					sessionId: "pi-wd-daemon",
@@ -1667,7 +1644,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 
 			// 6. Working swarm worker pauses watchdog until completion, whereas a parked swarm worker does not blind it.
 			const uSwarmWork: UserMessage = { role: "user", content: "SWARM_WORKING_HOLD_THEN_COMPLETE", timestamp: 6 };
-			typedByHuman(coord.humanPromptGate, uSwarmWork);
 			const rSwarmWork = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uSwarmWork], tools }), {
 					sessionId: "pi-wd-swarm-work",
@@ -1676,7 +1652,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 			assert.equal(rSwarmWork.stopReason, "stop", rSwarmWork.errorMessage);
 
 			const uSwarmParked: UserMessage = { role: "user", content: "SWARM_PARKED_STALL", timestamp: 7 };
-			typedByHuman(coord.humanPromptGate, uSwarmParked);
 			const rSwarmParked = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uSwarmParked], tools }), {
 					sessionId: "pi-wd-swarm-parked",
@@ -1697,7 +1672,6 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 				endedIds.push(agySessionId);
 			});
 			const uHook: UserMessage = { role: "user", content: "SILENT_STALL", timestamp: 8 };
-			typedByHuman(coord.humanPromptGate, uHook);
 			const releaseTimer = setTimeout(() => {
 				checkerBusy = false;
 			}, 140);

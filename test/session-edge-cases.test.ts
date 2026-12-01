@@ -26,7 +26,7 @@ import {
 	AgyTurnMirrorBroker,
 	createAgyMirrorToolDefinitions,
 } from "../src/tools/agy-mirror-tools.ts";
-import { interactiveContext, interactiveToolContext, typedByHuman } from "./human-input.ts";
+import { interactiveContext, interactiveToolContext } from "./human-input.ts";
 
 const TEST_MODEL: Model<"antigravity-acp"> = {
 	id: "gemini-4-neon",
@@ -685,7 +685,6 @@ describe("session coordination and resume edge cases", () => {
 				],
 				1,
 			);
-			typedByHuman(coordinator.humanPromptGate, turn1User);
 			const turn1 = await coordinator
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [turn1User], tools }), { sessionId: piSessionId })
 				.result();
@@ -706,7 +705,6 @@ describe("session coordination and resume edge cases", () => {
 				1,
 			);
 			const turn2User = makeUser(hugeText, 2);
-			typedByHuman(coordinator.humanPromptGate, turn2User);
 
 			const sentPayloads: unknown[] = [];
 			const turn2 = await coordinator
@@ -776,7 +774,6 @@ describe("session coordination and resume edge cases", () => {
 			);
 			let turn1: AssistantMessage;
 			try {
-				typedByHuman(firstProc.coordinator.humanPromptGate, turn1User);
 				turn1 = await firstProc.coordinator
 					.streamSimple(TEST_MODEL, normalizeContext({ messages: [turn1User], tools: firstProc.tools }), {
 						sessionId: piSessionId,
@@ -816,7 +813,6 @@ describe("session coordination and resume edge cases", () => {
 				);
 				const hugeResumePrompt = "B".repeat(125_000);
 				const turn2User = makeUser(hugeResumePrompt, 2);
-				typedByHuman(secondProc.coordinator.humanPromptGate, turn2User);
 				const sentPayloads: unknown[] = [];
 
 				const turn2 = await secondProc.coordinator
@@ -967,7 +963,6 @@ describe("session coordination and resume edge cases", () => {
 			let a1: AssistantMessage;
 			const firstProc = startCoordinator();
 			try {
-				typedByHuman(firstProc.coordinator.humanPromptGate, u1);
 				a1 = await firstProc.coordinator
 					.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1], tools: firstProc.tools }), {
 						sessionId: piSessionId,
@@ -995,10 +990,9 @@ describe("session coordination and resume edge cases", () => {
 			fs.rmSync(mock.callsLog, { force: true });
 			const secondProc = startCoordinator();
 			try {
-				const uRefused = makeUser("automated goal message", 2);
+				const uRefused = makeUser("refused auxiliary prompt", 2);
 				const aRefused = makeAssistant("", "error", 3);
 				const uNext = makeUser("real follow-up after refusal", 4);
-				typedByHuman(secondProc.coordinator.humanPromptGate, uNext);
 				const sent: unknown[] = [];
 
 				const res = await secondProc.coordinator
@@ -1040,7 +1034,6 @@ describe("session coordination and resume edge cases", () => {
 				const uAborted = makeUser("aborted after reaching agy", 5);
 				const aAborted = makeAssistant("", "aborted", 6);
 				const uNext = makeUser("next after diverged abort", 7);
-				typedByHuman(thirdProc.coordinator.humanPromptGate, uNext);
 				const sent: unknown[] = [];
 
 				const res = await thirdProc.coordinator
@@ -1165,7 +1158,6 @@ describe("session coordination and resume edge cases", () => {
 		try {
 			// Start Session A, which waits for `emit-delayed-now` before emitting background updates.
 			const promptA = makeUser("EMIT_DELAYED_UPDATES", 1);
-			typedByHuman(coordinator.humanPromptGate, promptA);
 			const resA = await coordinator
 				.streamSimple(modelA, normalizeContext({ messages: [promptA], tools }), { sessionId: "session-a" })
 				.result();
@@ -1190,7 +1182,6 @@ describe("session coordination and resume edge cases", () => {
 
 			// Positive check: when Session B itself receives updates, they DO apply to Session B.
 			const promptB = makeUser("EMIT_IMMEDIATE_UPDATES", 2);
-			typedByHuman(coordinator.humanPromptGate, promptB);
 			const resB = await coordinator
 				.streamSimple(modelB, normalizeContext({ messages: [promptB], tools }), { sessionId: "session-b" })
 				.result();
@@ -1226,7 +1217,6 @@ describe("session coordination and resume edge cases", () => {
 		try {
 			// Case 1: parent runs gemini-4-neon with reasoning "high".
 			const p1 = makeUser("SUBAGENT_CASES", 1);
-			typedByHuman(coordinator.humanPromptGate, p1);
 			const msg1 = await coordinator
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [p1], tools }), {
 					sessionId: "t4-a",
@@ -1270,7 +1260,6 @@ describe("session coordination and resume edge cases", () => {
 				interactiveContext(root, { sessionManager: { getSessionId: () => "t4-b", getBranch: () => [] } }),
 			);
 			const p2 = makeUser("SUBAGENT_CASES", 2);
-			typedByHuman(coordinator.humanPromptGate, p2);
 			const msg2 = await coordinator
 				.streamSimple(suffixedModel, normalizeContext({ messages: [p2], tools }), {
 					sessionId: "t4-b",
@@ -1312,7 +1301,6 @@ describe("session coordination and resume edge cases", () => {
 
 		try {
 			const prompt = makeUser("STRAY_TOOL_UPDATES", 1);
-			typedByHuman(coordinator.humanPromptGate, prompt);
 			const step1 = await coordinator
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [prompt], tools }), { sessionId: piSessionId })
 				.result();
@@ -1402,7 +1390,6 @@ describe("session coordination and resume edge cases", () => {
 
 		try {
 			const u1 = makeUser("first prompt", 1);
-			typedByHuman(coordinator.humanPromptGate, u1);
 			const a1 = await coordinator
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1], tools }), { sessionId: piSessionId })
 				.result();
@@ -1410,7 +1397,6 @@ describe("session coordination and resume edge cases", () => {
 
 			// agy runs a mirror tool, then the user stops the turn while agy keeps working.
 			const u2 = makeUser("STALL_AFTER_TOOL", 2);
-			typedByHuman(coordinator.humanPromptGate, u2);
 			const step1 = await coordinator
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1, a1, u2], tools }), { sessionId: piSessionId })
 				.result();
@@ -1442,7 +1428,6 @@ describe("session coordination and resume edge cases", () => {
 
 			fs.rmSync(mock.callsLog, { force: true });
 			const u3 = makeUser("follow-up after stop", 4);
-			typedByHuman(coordinator.humanPromptGate, u3);
 			const sent: unknown[] = [];
 			const next = await coordinator
 				.streamSimple(
@@ -1506,7 +1491,6 @@ describe("session coordination and resume edge cases", () => {
 			try {
 				// Turn 1: normal turn with persisted anchor.
 				u1 = makeUser("SQLITE_NORMAL_TURN:one", 1);
-				typedByHuman(proc1.coordinator.humanPromptGate, u1);
 				a1 = await proc1.coordinator
 					.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1], tools: proc1.tools }), { sessionId: piSessionId })
 					.result();
@@ -1516,7 +1500,6 @@ describe("session coordination and resume edge cases", () => {
 
 				// Turn 2: runs a mirror tool, then agy hits a step_type=17 400 error.
 				u2 = makeUser("SQLITE_ERROR_AFTER_TOOL", 2);
-				typedByHuman(proc1.coordinator.humanPromptGate, u2);
 				errStep1 = await proc1.coordinator
 					.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1, a1, u2], tools: proc1.tools }), { sessionId: piSessionId })
 					.result();
@@ -1549,16 +1532,16 @@ describe("session coordination and resume edge cases", () => {
 				assert.equal(entries.length, 2);
 
 				// A locally refused turn (never sent to agy) must NOT write a third anchor.
-				uRefused = makeUser("automated prompt", 4);
+				uRefused = makeUser("uncached auxiliary request", 4);
 				aRefused = await proc1.coordinator
 					.streamSimple(
 						TEST_MODEL,
 						normalizeContext({ messages: [u1, a1, u2, errStep1, errTr1, a2Err, uRefused], tools: proc1.tools }),
-						{ sessionId: piSessionId },
+						{ sessionId: piSessionId, cacheRetention: "none" },
 					)
 					.result();
 				assert.equal(aRefused.stopReason, "error");
-				assert.match(aRefused.errorMessage ?? "", /refusing a message you did not type/);
+				assert.match(aRefused.errorMessage ?? "", /refusing auxiliary request/);
 				await proc1.coordinator.persistTurnAnchor(
 					[u1, a1, u2, errStep1, errTr1, a2Err, uRefused, aRefused],
 					piSessionId,
@@ -1576,7 +1559,6 @@ describe("session coordination and resume edge cases", () => {
 				// Next prompt reattaches with session/resume across the anchored error turn and the refused turn.
 				fs.rmSync(mock.callsLog, { force: true });
 				const u3 = makeUser("SQLITE_NORMAL_TURN:after-error-resume", 5);
-				typedByHuman(proc1.coordinator.humanPromptGate, u3);
 				const sent: unknown[] = [];
 				const a3 = await proc1.coordinator
 					.streamSimple(
@@ -1600,7 +1582,6 @@ describe("session coordination and resume edge cases", () => {
 
 				// Turn 4: runs a mirror tool, then user presses Esc (aborted) -> anchored after cancel settles.
 				const u4 = makeUser("SQLITE_STALL_AFTER_TOOL", 6);
-				typedByHuman(proc1.coordinator.humanPromptGate, u4);
 				const historyBefore4 = [u1, a1, u2, errStep1, errTr1, a2Err, uRefused, aRefused, u3, a3];
 				const abortStep1 = await proc1.coordinator
 					.streamSimple(TEST_MODEL, normalizeContext({ messages: [...historyBefore4, u4], tools: proc1.tools }), { sessionId: piSessionId })
@@ -1641,7 +1622,6 @@ describe("session coordination and resume edge cases", () => {
 				const proc2 = startCoordinator();
 				try {
 					const u5 = makeUser("SQLITE_NORMAL_TURN:after-restart", 8);
-					typedByHuman(proc2.coordinator.humanPromptGate, u5);
 					const sent2: unknown[] = [];
 					const a5 = await proc2.coordinator
 						.streamSimple(
@@ -1666,7 +1646,6 @@ describe("session coordination and resume edge cases", () => {
 				const proc3 = startCoordinator();
 				try {
 					const uBranch = makeUser("SQLITE_NORMAL_TURN:branched-back", 9);
-					typedByHuman(proc3.coordinator.humanPromptGate, uBranch);
 					const branched = await proc3.coordinator
 						.streamSimple(
 							TEST_MODEL,

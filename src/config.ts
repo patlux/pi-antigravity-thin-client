@@ -52,7 +52,7 @@ export interface BridgeConfig {
 	mcpHoldLimitMs: number;
 	/**
 	 * Fork: minutes without activity after which the agy process of a Pi session stops
-	 * (src/session/idle-release.ts); 0 keeps it running. The next typed prompt continues
+	 * (src/session/idle-release.ts); 0 keeps it running. The next prompt continues
 	 * the same conversation.
 	 */
 	idleReleaseMinutes: number;

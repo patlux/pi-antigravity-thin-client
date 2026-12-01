@@ -376,9 +376,9 @@ function toNonRetryableApiErrorMessage(rawMessage: string): string {
 	if (!trimmed) {
 		return "Antigravity stopped this turn because of an error.";
 	}
-	// Thin-client UX guard: keep generic upstream failures outside Pi's automatic retry
-	// classifier so Pi shows the real error instead of scheduling an auto-retry that
-	// HumanPromptGate immediately refuses.
+	// Keep recorded Antigravity backend failures outside Pi's automatic retry classifier:
+	// agy already retries transient API errors internally and has recorded the user prompt
+	// in its conversation, so letting Pi resend it would duplicate the turn or diverge.
 	return isPiRetryableErrorText(trimmed) ? NON_RETRYABLE_BACKEND_ERROR_FALLBACK : trimmed;
 }
 

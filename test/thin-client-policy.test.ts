@@ -3,15 +3,29 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { normalizeContext, type Model, type UserMessage } from "@earendil-works/pi-ai";
+import {
+	isRetryableAssistantError,
+	normalizeContext,
+	type AssistantMessage,
+	type Message,
+	type Model,
+	type UserMessage,
+} from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { AcpProcessManager } from "../src/acp/process-manager.ts";
 import { DEFAULT_BRIDGE_CONFIG, loadBridgeConfig, resolveEffectiveFlags } from "../src/config.ts";
 import { filterToolsForHostMcpBridge } from "../src/mcp/pi-mcp-forwarder.ts";
 import { buildFreshReplayPlan } from "../src/session/reconcile.ts";
 import { TurnCoordinator } from "../src/session/turn-coordinator.ts";
+import {
+	AUXILIARY_REFUSED,
+	NO_NEW_PROMPT_REFUSED,
+	REPLAY_REFUSED,
+	RESUME_DIVERGED_REFUSED,
+	ThinClientPolicyError,
+	trailingUserMessages,
+} from "../src/thin-client-policy.ts";
 import { AgyTurnMirrorBroker, createAgyMirrorToolDefinitions } from "../src/tools/agy-mirror-tools.ts";
-import { typedByHuman } from "./human-input.ts";
 
 const TEST_MODEL: Model<"antigravity-acp"> = {
 	id: "gemini-4-neon",
@@ -38,6 +52,26 @@ function stubPi(): ExtensionAPI {
 
 function user(text: string, timestamp = 1): UserMessage {
 	return { role: "user", content: text, timestamp };
+}
+
+function assistant(stopReason: AssistantMessage["stopReason"], timestamp: number): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text: "answer" }],
+		api: "antigravity-acp",
+		provider: "antigravity",
+		model: "gemini-4-neon",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason,
+		timestamp,
+	};
 }
 
 function withTempAgentDir<T>(fn: (dir: string) => T): T {
@@ -78,9 +112,8 @@ async function runTurn(params: {
 	withTools: boolean;
 	systemPrompt?: string;
 	messageText?: string;
+	messages?: Message[];
 	cacheRetention?: "none" | "short" | "long";
-	/** Report the message as typed by the human (Pi's `input` + `message_start`). Default: true. */
-	typed?: boolean;
 }) {
 	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-policy-turn-"));
 	const agy = writeRecordingAgy(tmp);
@@ -105,13 +138,10 @@ async function runTurn(params: {
 			}))
 		: undefined;
 	try {
-		const message = user(params.messageText ?? "hello");
-		if (params.typed ?? true) {
-			typedByHuman(coord.humanPromptGate, message);
-		}
+		const messages = params.messages ?? [user(params.messageText ?? "hello")];
 		const ctx = normalizeContext({
 			systemPrompt: params.systemPrompt,
-			messages: [message],
+			messages,
 			tools,
 		});
 		const stream = coord.streamSimple(TEST_MODEL, ctx, {
@@ -221,38 +251,19 @@ describe("thin-client policy", () => {
 		assert.throws(
 			() =>
 				buildFreshReplayPlan({
-					visibleMessages: [
-						user("earlier", 1),
-						{
-							role: "assistant",
-							content: [{ type: "text", text: "earlier answer" }],
-							api: "antigravity-acp",
-							provider: "antigravity",
-							model: "gemini-4-neon",
-							usage: {
-								input: 0,
-								output: 0,
-								cacheRead: 0,
-								cacheWrite: 0,
-								totalTokens: 0,
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-							},
-							stopReason: "stop",
-							timestamp: 2,
-						},
-						user("next", 3),
-					],
+					visibleMessages: [user("earlier", 1), assistant("stop", 2), user("next", 3)],
 					maxContextWindowTokens: 512_000,
 				}),
 			/refusing to replay earlier conversation/,
 		);
 	});
 
-	it("refuses headless use (subagents, workflows, pi -p)", async () => {
-		for (const hasUI of [undefined, false]) {
+	it("allows interactive and headless use (subagents, workflows, pi -p, RPC) when mirror tools are declared", async () => {
+		for (const hasUI of [undefined, false, true]) {
 			const msg = await runTurn({ hasUI, withTools: true });
 			assert.equal(msg.stopReason, "error");
-			assert.match(msg.errorMessage ?? "", /refusing headless use/);
+			assert.doesNotMatch(msg.errorMessage ?? "", /thin client/);
+			assert.equal(msg.agyStarted, true, `hasUI=${String(hasUI)} should reach agy`);
 		}
 	});
 
@@ -260,6 +271,7 @@ describe("thin-client policy", () => {
 		const msg = await runTurn({ hasUI: true, withTools: false });
 		assert.equal(msg.stopReason, "error");
 		assert.match(msg.errorMessage ?? "", /refusing auxiliary request/);
+		assert.equal(msg.agyStarted, false);
 	});
 
 	it("refuses compaction and other uncached one-off requests", async () => {
@@ -271,23 +283,44 @@ describe("thin-client policy", () => {
 		});
 		assert.equal(compaction.stopReason, "error");
 		assert.match(compaction.errorMessage ?? "", /refusing auxiliary request/);
+		assert.equal(compaction.agyStarted, false);
 
 		const uncached = await runTurn({ hasUI: true, withTools: true, cacheRetention: "none" });
 		assert.equal(uncached.stopReason, "error");
 		assert.match(uncached.errorMessage ?? "", /refusing auxiliary request/);
+		assert.equal(uncached.agyStarted, false);
 	});
 
-	it("lets a typed interactive prompt with declared tools reach the agy process", async () => {
-		const msg = await runTurn({ hasUI: true, withTools: true });
-		assert.equal(msg.stopReason, "error");
-		assert.doesNotMatch(msg.errorMessage ?? "", /thin client/);
-		assert.equal(msg.agyStarted, true);
+	it("refuses requests without a new user prompt before starting agy", async () => {
+		for (const messages of [[], [user("earlier", 1), assistant("stop", 2)]]) {
+			const msg = await runTurn({ hasUI: true, withTools: true, messages });
+			assert.equal(msg.stopReason, "error");
+			assert.match(msg.errorMessage ?? "", /refusing a request without a new prompt/);
+			assert.equal(msg.agyStarted, false);
+		}
 	});
 
-	it("refuses a prompt nobody typed before starting agy", async () => {
-		const msg = await runTurn({ hasUI: true, withTools: true, typed: false });
-		assert.equal(msg.stopReason, "error");
-		assert.match(msg.errorMessage ?? "", /refusing a message you did not type/);
-		assert.equal(msg.agyStarted, false);
+	it("finds new user prompts after the last answer or tool result", () => {
+		const earlier = user("earlier", 1);
+		const next = user("next", 4);
+		assert.deepEqual(trailingUserMessages([earlier, assistant("error", 2), next]), [next]);
+		assert.deepEqual(trailingUserMessages([earlier, assistant("stop", 2)]), []);
+	});
+
+	it("words every refusal and quota error so that Pi does not retry it", () => {
+		for (const reason of [
+			AUXILIARY_REFUSED,
+			NO_NEW_PROMPT_REFUSED,
+			REPLAY_REFUSED,
+			RESUME_DIVERGED_REFUSED,
+		]) {
+			const failed = assistant("error", 1);
+			failed.errorMessage = new ThinClientPolicyError(reason).message;
+			assert.equal(isRetryableAssistantError(failed), false, reason);
+		}
+		const quota = assistant("error", 1);
+		quota.errorMessage =
+			"Antigravity quota exceeded (429): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted.";
+		assert.equal(isRetryableAssistantError(quota), false);
 	});
 });
