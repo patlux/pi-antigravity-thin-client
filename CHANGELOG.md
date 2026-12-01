@@ -2,6 +2,18 @@
 
 Fork releases of pi-antigravity-thin-client. Versions follow SemVer; entries come from the Markdown changesets in `.changeset/`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the release workflow. The upstream changelog of pi-antigravity-bridge is in [docs/upstream/CHANGELOG.md](docs/upstream/CHANGELOG.md).
 
+## 0.6.0 - 2026-12-01
+
+Upstream base: pi-antigravity-bridge 0.1.16.
+
+### Added
+
+- Pin previously answered questions and answers directly above the active dialog during multi-question ask_question prompts, and clear the widget once the form completes.
+
+### Fixed
+
+- Fold companion _other / __other text fields into multi-select ask_question menus so answering no longer triggers a second "Other" prompt, strip agy's generic question-count prefix, and display each asked question and answer in Pi's question tool card.
+
 ## 0.5.0 - 2026-12-01
 
 Upstream base: pi-antigravity-bridge 0.1.16.
