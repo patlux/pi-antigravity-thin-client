@@ -14,7 +14,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { AcpProcessManager } from "../src/acp/process-manager.ts";
-import { DEFAULT_BRIDGE_CONFIG, type BridgeConfig } from "../src/config.ts";
+import { DEFAULT_BRIDGE_CONFIG, loadBridgeConfig, type BridgeConfig } from "../src/config.ts";
 import {
 	AGY_SESSION_ANCHOR_CUSTOM_TYPE,
 	captureSqliteCheckpoint,
@@ -1121,6 +1121,7 @@ describe("session coordination and resume edge cases", () => {
 			...DEFAULT_BRIDGE_CONFIG,
 			agyBin: mock.bin,
 			geminiDir: path.join(root, ".gemini"),
+			syncSessionTitle: true,
 		};
 		const setNames: string[] = [];
 		const statusCalls: string[] = [];
@@ -1189,6 +1190,67 @@ describe("session coordination and resume edge cases", () => {
 			assert.deepEqual(setNames, ["Current Session Title"]);
 			assert.equal(modelB.contextWindow, 1_048_576);
 			assert.ok(statusCalls.some((entry) => entry.startsWith("session-b:")));
+		} finally {
+			await coordinator.dispose();
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("skips session_info_update titles by default and reads syncSessionTitle from config/env", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-sync-title-default-"));
+		const mock = writeEdgeCaseMockAgy(root);
+		const config: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			agyBin: mock.bin,
+			geminiDir: path.join(root, ".gemini"),
+		};
+		const setNames: string[] = [];
+		const model: Model<"antigravity-acp"> = { ...TEST_MODEL, contextWindow: 200_000 };
+		const pi = createStubPi({
+			getSessionName: () => undefined,
+			onSetSessionName: (name) => setNames.push(name),
+		});
+		const broker = new AgyTurnMirrorBroker();
+		const coordinator = new TurnCoordinator(pi, new AcpProcessManager(), broker, config);
+		const tools = createAgyMirrorToolDefinitions(broker).map((t) => ({
+			name: t.name,
+			description: t.description,
+			parameters: t.parameters,
+		}));
+
+		coordinator.setActiveContext(
+			interactiveContext(root, {
+				model,
+				sessionManager: {
+					getSessionId: () => "session-default-title",
+					getBranch: () => [],
+				},
+			}),
+		);
+
+		try {
+			assert.equal(loadBridgeConfig({ env: { PI_CODING_AGENT_DIR: root } }).syncSessionTitle, false);
+			fs.writeFileSync(path.join(root, "antigravity.json"), JSON.stringify({ syncSessionTitle: true }));
+			assert.equal(loadBridgeConfig({ env: { PI_CODING_AGENT_DIR: root } }).syncSessionTitle, true);
+			assert.equal(
+				loadBridgeConfig({ env: { PI_CODING_AGENT_DIR: root, PI_AGY_SYNC_SESSION_TITLE: "false" } })
+					.syncSessionTitle,
+				false,
+			);
+			assert.equal(
+				loadBridgeConfig({ env: { PI_CODING_AGENT_DIR: root, PI_AGY_SYNC_SESSION_TITLE: "invalid" } })
+					.syncSessionTitle,
+				true,
+			);
+
+			const res = await coordinator
+				.streamSimple(model, normalizeContext({ messages: [makeUser("EMIT_IMMEDIATE_UPDATES", 1)], tools }), {
+					sessionId: "session-default-title",
+				})
+				.result();
+			assert.equal(res.stopReason, "stop");
+			assert.deepEqual(setNames, [], "default config must leave Pi session naming to Pi");
+			assert.equal(model.contextWindow, 1_048_576, "usage_update must still apply");
 		} finally {
 			await coordinator.dispose();
 			fs.rmSync(root, { recursive: true, force: true });

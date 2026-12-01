@@ -56,6 +56,12 @@ export interface BridgeConfig {
 	 * the same conversation.
 	 */
 	idleReleaseMinutes: number;
+	/**
+	 * Fork: whether to copy Antigravity's ACP `session_info_update` title into an unnamed
+	 * Pi session. Disabled by default so Pi's own session namer stays in control instead of
+	 * treating Antigravity's early title as a user-chosen `/name`.
+	 */
+	syncSessionTitle: boolean;
 	/** 自定义 agy 可执行文件路径 */
 	agyBin?: string;
 	/** 自定义 Gemini 根目录（默认 ~/.gemini） */
@@ -89,6 +95,7 @@ export const DEFAULT_BRIDGE_CONFIG: Readonly<BridgeConfig> = {
 	sandbox: false,
 	mcpHoldLimitMs: 165_000,
 	idleReleaseMinutes: 30,
+	syncSessionTitle: false,
 	geminiDir: path.join(os.homedir(), ".gemini"),
 	appDataDirName: "antigravity-cli",
 };
@@ -260,6 +267,7 @@ function applyRawConfigObject(base: BridgeConfig, raw: Record<string, unknown>):
 		next.mcpHoldLimitMs = Math.max(5_000, Math.min(175_000, Math.floor(raw.mcpHoldLimitMs)));
 	}
 	next.idleReleaseMinutes = parseIdleReleaseMinutes(raw.idleReleaseMinutes, next.idleReleaseMinutes);
+	next.syncSessionTitle = parseStrictBoolean(raw.syncSessionTitle, next.syncSessionTitle);
 
 	if (typeof raw.agyBin === "string" && raw.agyBin.trim().length > 0) {
 		next.agyBin = expandHomeDir(raw.agyBin);
@@ -314,6 +322,12 @@ export function loadBridgeConfig(options: LoadBridgeConfigOptions = {}): BridgeC
 		config.idleReleaseMinutes = parseIdleReleaseMinutes(
 			Number(env.PI_AGY_IDLE_RELEASE_MINUTES),
 			config.idleReleaseMinutes,
+		);
+	}
+	if (env.PI_AGY_SYNC_SESSION_TITLE !== undefined) {
+		config.syncSessionTitle = parseStrictBoolean(
+			env.PI_AGY_SYNC_SESSION_TITLE,
+			config.syncSessionTitle,
 		);
 	}
 	if (env.PI_AGY_GEMINI_DIR?.trim()) {

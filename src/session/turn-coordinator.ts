@@ -1149,6 +1149,9 @@ export class TurnCoordinator {
 		}
 
 		if (update.sessionUpdate === "session_info_update") {
+			if (!this.currentConfig.syncSessionTitle) {
+				return;
+			}
 			if (ledger.piSessionKey !== this.resolveCurrentPiSessionKey()) {
 				return;
 			}
