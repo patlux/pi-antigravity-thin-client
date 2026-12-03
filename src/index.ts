@@ -377,6 +377,20 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		background.clearLive();
 	});
 
+	pi.on("input", (event, ctx) => {
+		if (
+			ctx.model?.provider === ANTIGRAVITY_PROVIDER_ID &&
+			event.streamingBehavior === "steer" &&
+			typeof ctx.isIdle === "function" &&
+			!ctx.isIdle()
+		) {
+			coordinator.notifySteerInputQueued(ctx.sessionManager.getSessionId(), () =>
+				typeof ctx.hasPendingMessages === "function" ? ctx.hasPendingMessages() : false,
+			);
+		}
+		return { action: "continue" };
+	});
+
 	pi.on("turn_end", async (event: TurnEndEvent, ctx) => {
 		if (ctx.model?.provider !== ANTIGRAVITY_PROVIDER_ID) return;
 		background.sync(ctx);

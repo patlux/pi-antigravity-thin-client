@@ -339,6 +339,52 @@ async function main() {
 	check("8 pi -p sends only the prompt text", () =>
 		assert.deepEqual(promptsSent(mark), typedPrompt("headless question kappa")));
 
+	// 9. Native Pi steering (Enter during a running tool) sends a second session/prompt without session/cancel or toast.
+	target = await startPi([]);
+	mark = calls().length;
+	await type(target, "run a slow tool lambda");
+	await waitFor(target, /sleep 2 && echo slow/);
+	await sleep(300);
+	await type(target, "steer mid tool mu");
+	await waitFor(target, /turn=2 steered: steer mid tool mu/);
+	await sleep(400);
+	show("9: native steering at tool boundary", target);
+	check("9 steers natively at tool boundary without session/cancel or deferred toast", () => {
+		const screen = pane(target);
+		assert.match(screen, /SLOW TOOL DONE/);
+		assert.match(screen, /turn=2 steered: steer mid tool mu/);
+		assert.doesNotMatch(screen, /Antigravity is still working/);
+		assert.equal(calls().slice(mark).some((call) => call.method === "session/cancel"), false);
+		assert.deepEqual(promptsSent(mark), [
+			...typedPrompt("run a slow tool lambda"),
+			...typedPrompt("steer mid tool mu"),
+		]);
+	});
+	await quit(target);
+
+	// 10. Native Pi steering (Enter while agy >= 1.5.20 holds session/prompt open for a background task).
+	target = await startPi([]);
+	mark = calls().length;
+	await type(target, "run a background task nu");
+	await waitFor(target, /Background deploy started\./);
+	await sleep(700);
+	await type(target, "steer during bg xi");
+	await waitFor(target, /turn=2 steered: steer during bg xi/);
+	await sleep(400);
+	show("10: native steering during background wait", target);
+	check("10 yields background-waiting turn cleanly and steers without session/cancel", () => {
+		const screen = pane(target);
+		assert.match(screen, /Background deploy started\./);
+		assert.match(screen, /turn=2 steered: steer during bg xi/);
+		assert.doesNotMatch(screen, /Antigravity is still working/);
+		assert.equal(calls().slice(mark).some((call) => call.method === "session/cancel"), false);
+		assert.deepEqual(promptsSent(mark), [
+			...typedPrompt("run a background task nu"),
+			...typedPrompt("steer during bg xi"),
+		]);
+	});
+	await quit(target);
+
 	check("only the expected prompts reached agy", () =>
 		assert.deepEqual(promptsSent(0), [
 			...typedPrompt("first question alpha"),
@@ -350,6 +396,10 @@ async function main() {
 			...typedPrompt("fail after a tool theta"),
 			...typedPrompt("after error restart iota"),
 			...typedPrompt("headless question kappa"),
+			...typedPrompt("run a slow tool lambda"),
+			...typedPrompt("steer mid tool mu"),
+			...typedPrompt("run a background task nu"),
+			...typedPrompt("steer during bg xi"),
 		]));
 }
 

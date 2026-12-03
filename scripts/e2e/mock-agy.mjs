@@ -172,8 +172,45 @@ rl.on("line", (line) => {
 				}, 50);
 				return;
 			}
+			if (text.startsWith("run a slow tool")) {
+				appendSteps(p.sessionId, [14, 21]);
+				const h = readHistory(p.sessionId);
+				h.items.push({ role: "user", text });
+				writeHistory(p.sessionId, h);
+				runningPrompts.set(p.sessionId, msg.id);
+				update(p.sessionId, { sessionUpdate: "tool_call", toolCallId: "mock-slow-tool-1", title: "sleep 2 && echo slow", kind: "execute", status: "in_progress", rawInput: { CommandLine: "sleep 2 && echo slow" } });
+				setTimeout(() => {
+					if (runningPrompts.get(p.sessionId) !== msg.id) return;
+					update(p.sessionId, { sessionUpdate: "tool_call_update", toolCallId: "mock-slow-tool-1", status: "completed", rawOutput: "SLOW TOOL DONE" });
+				}, 1800);
+				return;
+			}
+			if (text.startsWith("run a background task")) {
+				appendSteps(p.sessionId, [14, 21, 15]);
+				const h = readHistory(p.sessionId);
+				h.items.push({ role: "user", text });
+				writeHistory(p.sessionId, h);
+				const sysDir = path.join(geminiDir, "antigravity-cli", "brain", p.sessionId, ".system_generated");
+				fs.mkdirSync(path.join(sysDir, "logs"), { recursive: true });
+				fs.mkdirSync(path.join(sysDir, "tasks"), { recursive: true });
+				fs.writeFileSync(path.join(sysDir, "tasks", "task-1.log"), "building...\n");
+				const nowIso = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+				fs.appendFileSync(
+					path.join(sysDir, "logs", "transcript.jsonl"),
+					`${JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: nowIso, content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` })}\n` +
+						`${JSON.stringify({ step_index: 1, source: "MODEL", type: "GENERIC", status: "RUNNING", created_at: nowIso, content: `Tool is running as a background task with task id: ${p.sessionId}/task-1\nTask Description: make deploy\nTask logs are available at: file://${sysDir}/tasks/task-1.log` })}\n`,
+				);
+				runningPrompts.set(p.sessionId, msg.id);
+				update(p.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Background deploy started." } });
+				return;
+			}
+			const superseded = runningPrompts.get(p.sessionId);
+			if (superseded !== undefined) {
+				runningPrompts.delete(p.sessionId);
+				send({ jsonrpc: "2.0", id: superseded, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 } } });
+			}
 			const turn = appendSteps(p.sessionId, [14, 15]);
-			const answer = `MOCK conv=${p.sessionId.slice(0, 8)} turn=${turn} heard: ${text}`;
+			const answer = `MOCK conv=${p.sessionId.slice(0, 8)} turn=${turn} ${superseded !== undefined ? "steered" : "heard"}: ${text}`;
 			const h = readHistory(p.sessionId);
 			h.items.push({ role: "user", text }, { role: "agent", text: answer });
 			writeHistory(p.sessionId, h);

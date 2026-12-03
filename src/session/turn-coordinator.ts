@@ -134,6 +134,8 @@ import {
  */
 const QUOTA_EXCEEDED_ERROR = ANTIGRAVITY_QUOTA_EXCEEDED_PREFIX;
 const DEFAULT_PROMPT_INACTIVITY_TIMEOUT_MS = 15 * 60 * 1000;
+const DEFAULT_STEER_YIELD_QUIET_MS = 300;
+const STEER_YIELD_MIN_DELAY_MS = 20;
 
 class PromptInactivityTimeoutError extends Error {
 	constructor() {
@@ -176,8 +178,10 @@ function collectAvailableModeIds(
 type PumpQueueItem =
 	| { kind: "acp_update"; update: AcpSessionUpdatePayload }
 	| { kind: "mcp_parked"; call: ParkedToolCall }
-	| { kind: "prompt_done"; response: AcpPromptResponse }
-	| { kind: "prompt_error"; error: unknown };
+	| { kind: "prompt_done"; response: AcpPromptResponse; promptSeq: number }
+	| { kind: "prompt_error"; error: unknown; promptSeq: number }
+	| { kind: "prompt_superseded"; promptSeq: number }
+	| { kind: "steer_yield" };
 
 /** 异步 FIFO 事件队列，驱动单个原生 ACP Turn 跨多个 Pi `streamSimple` 步无缝流转 */
 class AsyncEventQueue<T> {
@@ -334,6 +338,14 @@ interface ActiveTurnPump {
 	turnStartStepIdx: number;
 	/** Wall-clock timestamp of the most recent prompt activity update (for the inactivity watchdog). */
 	lastActivityAtMs: number;
+	/** Monotonic sequence of `session/prompt` requests sent on this turn (native ACP steering advances it). */
+	promptSeq: number;
+	/** Wall-clock timestamp of the most recent content chunk or tool call (for quiet-window steer yield). */
+	lastContentChunkAtMs: number;
+	/** Pending steer-yield state while Pi is blocked waiting on agy background work. */
+	pendingSteerYield: boolean;
+	steerYieldTimer?: ReturnType<typeof setTimeout>;
+	hasPendingSteerMessages?: () => boolean;
 }
 
 interface PendingGenSlicePool {
@@ -399,14 +411,8 @@ interface ManagedSessionLedger {
 	/** Mirror `tool_call` IDs queued during the active turn so early `tool_call_update` events are accepted while stray updates are ignored. */
 	announcedMirrorCallIds: Set<string>;
 	activePump?: ActiveTurnPump;
-	/** 当前会话在后端仍在途的 `session/prompt` RPC Promise（严禁在它结算前重叠发送下一条 `session/prompt`） */
+	/** In-flight `session/prompt` RPC promise for this session (updated when a native ACP steer supersedes it). */
 	inFlightPrompt?: Promise<void>;
-	/**
-	 * Messages typed while agy works (Pi steering), sent as the next prompt once the
-	 * running agy turn ends. Cancelling the turn instead would also stop agy's
-	 * background tasks and subagents.
-	 */
-	deferredSteerBlocks?: AcpPromptBlock[];
 	/** Fork (idle-release.ts): last prompt or update from agy on this session. */
 	lastActivityAtMs: number;
 	/** Fork (idle-release.ts): transcript digest of the last turn anchor written for this session. */
@@ -471,6 +477,8 @@ export class TurnCoordinator {
 	private turnBlockingWorkChecker?: (agySessionId: string) => boolean | undefined;
 	private turnEndedListener?: (agySessionId: string) => void;
 	private promptInactivityTimeoutMs = DEFAULT_PROMPT_INACTIVITY_TIMEOUT_MS;
+	private steerYieldQuietMs = DEFAULT_STEER_YIELD_QUIET_MS;
+	private readonly pendingSteerInputs = new Map<string, () => boolean>();
 	private activeDialogDepth = 0;
 	/** Fork (idle-release.ts): `streamSimple` calls that have not finished yet. */
 	private activeStreamSteps = 0;
@@ -595,6 +603,15 @@ export class TurnCoordinator {
 		this.promptInactivityTimeoutMs = Math.floor(ms);
 	}
 
+	/** Overrides the quiet window before yielding a background-waiting step for Pi steering. */
+	setSteerYieldQuietMs(ms: number): void {
+		if (!Number.isFinite(ms) || ms < 0) {
+			this.steerYieldQuietMs = DEFAULT_STEER_YIELD_QUIET_MS;
+			return;
+		}
+		this.steerYieldQuietMs = Math.floor(ms);
+	}
+
 	private notifyWarning(message: string): void {
 		const ctx = this.activeContext;
 		if (ctx?.hasUI && typeof ctx.ui?.notify === "function") {
@@ -634,24 +651,132 @@ export class TurnCoordinator {
 		return requestedMode;
 	}
 
-	private notifySteerDeferred(): void {
-		const ctx = this.activeContext;
-		if (ctx?.hasUI) {
-			ctx.ui.notify(
-				"Antigravity is still working. Your message goes out when the current step ends; nothing is cancelled.",
-				"info",
-			);
+	private clearSteerYieldTimer(pump: ActiveTurnPump | undefined): void {
+		if (!pump) return;
+		pump.pendingSteerYield = false;
+		if (pump.steerYieldTimer !== undefined) {
+			clearTimeout(pump.steerYieldTimer);
+			pump.steerYieldTimer = undefined;
 		}
 	}
 
-	/** A cancelled or failed turn never sends the waiting messages; say so. */
-	private dropDeferredSteer(ledger: ManagedSessionLedger): void {
-		if (!ledger.deferredSteerBlocks || ledger.deferredSteerBlocks.length === 0) return;
-		ledger.deferredSteerBlocks = undefined;
-		const ctx = this.activeContext;
-		if (ctx?.hasUI) {
-			ctx.ui.notify("Antigravity: your waiting message was not sent because the step was cancelled.", "warning");
+	private hasTurnBlockingBackgroundWork(
+		ledger: ManagedSessionLedger,
+		fallbackWatcherRef?: { current?: AgyActivityWatcher },
+	): boolean {
+		if (!ledger.conn.isAlive || ledger.toolMode === "pi-tools") {
+			return false;
 		}
+		const fromController = this.turnBlockingWorkChecker?.(ledger.agySessionId);
+		if (fromController !== undefined) {
+			return fromController;
+		}
+		try {
+			if (fallbackWatcherRef) {
+				if (!fallbackWatcherRef.current) {
+					fallbackWatcherRef.current = new AgyActivityWatcher({
+						agySessionId: ledger.agySessionId,
+						systemDir: path.join(
+							resolveAgyAppDataDir(this.currentConfig),
+							"brain",
+							ledger.agySessionId,
+							".system_generated",
+						),
+						isAlive: () => ledger.conn.isAlive,
+						onSnapshot: () => {},
+						onTurnFinished: () => {},
+					});
+				}
+				return fallbackWatcherRef.current.hasPendingWork({
+					includeDaemons: false,
+					includeParkedSwarm: false,
+					includeRunningTurns: false,
+				});
+			}
+			return agyHasPendingWork(this.currentConfig, ledger.agySessionId);
+		} catch {
+			return false;
+		}
+	}
+
+	private scheduleSteerYieldCheck(
+		ledger: ManagedSessionLedger,
+		pump: ActiveTurnPump,
+		minDelayMs: number,
+	): void {
+		if (pump.steerYieldTimer !== undefined) {
+			clearTimeout(pump.steerYieldTimer);
+			pump.steerYieldTimer = undefined;
+		}
+		const quietRemaining = Math.max(0, this.steerYieldQuietMs - (Date.now() - pump.lastContentChunkAtMs));
+		const delay = Math.max(minDelayMs, quietRemaining);
+		const timer = setTimeout(() => {
+			if (pump.steerYieldTimer === timer) {
+				pump.steerYieldTimer = undefined;
+			}
+			if (
+				ledger.activePump !== pump ||
+				pump.finished ||
+				!pump.pendingSteerYield ||
+				this.activeStreamSteps <= 0
+			) {
+				pump.pendingSteerYield = false;
+				return;
+			}
+			let stillPending = false;
+			try {
+				stillPending = pump.hasPendingSteerMessages ? pump.hasPendingSteerMessages() : false;
+			} catch {
+				stillPending = false;
+			}
+			if (!stillPending) {
+				pump.pendingSteerYield = false;
+				this.pendingSteerInputs.delete(ledger.piSessionKey);
+				return;
+			}
+			if (this.activeDialogDepth > 0) {
+				this.scheduleSteerYieldCheck(ledger, pump, Math.max(STEER_YIELD_MIN_DELAY_MS, this.steerYieldQuietMs));
+				return;
+			}
+			if (!this.hasTurnBlockingBackgroundWork(ledger)) {
+				this.scheduleSteerYieldCheck(ledger, pump, Math.max(250, this.steerYieldQuietMs));
+				return;
+			}
+			const remainingQuiet = this.steerYieldQuietMs - (Date.now() - pump.lastContentChunkAtMs);
+			if (remainingQuiet > 0) {
+				this.scheduleSteerYieldCheck(ledger, pump, remainingQuiet);
+				return;
+			}
+			if (pump.queue.peek() !== undefined) {
+				this.scheduleSteerYieldCheck(ledger, pump, STEER_YIELD_MIN_DELAY_MS);
+				return;
+			}
+			pump.pendingSteerYield = false;
+			pump.queue.push({ kind: "steer_yield" });
+		}, delay);
+		timer.unref?.();
+		pump.steerYieldTimer = timer;
+	}
+
+	/**
+	 * Called when Pi queues a steering message during an active Antigravity turn.
+	 * While agy >= 1.5.20 holds `session/prompt` open waiting for background tasks or
+	 * subagents, cleanly yields the current Pi stream step once output is quiet so Pi
+	 * delivers the steering message right away via native ACP steering without cancelling.
+	 */
+	notifySteerInputQueued(
+		piSessionId: string | undefined,
+		hasPendingMessages: () => boolean,
+	): void {
+		const key = this.resolveCurrentPiSessionKey(piSessionId);
+		this.pendingSteerInputs.set(key, hasPendingMessages);
+		const ledger = this.ledgers.get(key);
+		if (!ledger || ledger.toolMode !== "agy-tools") return;
+		const pump = ledger.activePump;
+		if (!pump || pump.finished || this.activeStreamSteps <= 0) return;
+		pump.pendingSteerYield = true;
+		pump.hasPendingSteerMessages = hasPendingMessages;
+		this.scheduleSteerYieldCheck(ledger, pump, STEER_YIELD_MIN_DELAY_MS);
 	}
 
 	/** Whether the agy process serving this conversation is still running. */
@@ -670,6 +795,8 @@ export class TurnCoordinator {
 	}
 
 	private finishActivePump(ledger: ManagedSessionLedger): void {
+		this.clearSteerYieldTimer(ledger.activePump);
+		this.pendingSteerInputs.delete(ledger.piSessionKey);
 		const maxStep = snapshotTurnStepWatermark(this.currentConfig, ledger.agySessionId);
 		if (maxStep >= 0) {
 			ledger.lastTurnEndStepIdx = Math.max(ledger.lastTurnEndStepIdx ?? -1, maxStep);
@@ -846,7 +973,6 @@ export class TurnCoordinator {
 					!ledger.activePump &&
 					ledger.parkedCalls.size === 0 &&
 					!ledger.inFlightPrompt &&
-					!ledger.deferredSteerBlocks?.length &&
 					!ledger.initialReplayPending &&
 					ledger.anchoredTranscriptDigest !== undefined &&
 					ledger.anchoredTranscriptDigest === ledger.syncedTranscriptDigest &&
@@ -906,7 +1032,6 @@ export class TurnCoordinator {
 	}
 
 	private abortLedgerTurnNonBlocking(ledger: ManagedSessionLedger): void {
-		this.dropDeferredSteer(ledger);
 		this.httpMcpBridge.markSessionTurnCancelled(ledger.agySessionId);
 		this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "Aborted");
 		for (const [, parked] of ledger.parkedCalls) {
@@ -975,6 +1100,8 @@ export class TurnCoordinator {
 		ledger.parkedCalls.clear();
 		ledger.detachedCallIds.clear();
 		ledger.announcedMirrorCallIds.clear();
+		this.clearSteerYieldTimer(ledger.activePump);
+		this.pendingSteerInputs.delete(ledger.piSessionKey);
 		ledger.activePump = undefined;
 		ledger.inFlightPrompt = undefined;
 
@@ -1028,6 +1155,7 @@ export class TurnCoordinator {
 	}
 
 	async dispose(): Promise<void> {
+		this.pendingSteerInputs.clear();
 		for (const ledger of Array.from(this.ledgers.values())) {
 			await this.teardownLedger(ledger);
 		}
@@ -1084,7 +1212,15 @@ export class TurnCoordinator {
 				update.sessionUpdate === "plan" ||
 				update.sessionUpdate === "usage_update")
 		) {
-			ledger.activePump.lastActivityAtMs = Date.now();
+			const now = Date.now();
+			ledger.activePump.lastActivityAtMs = now;
+			if (
+				update.sessionUpdate === "agent_message_chunk" ||
+				update.sessionUpdate === "agent_thought_chunk" ||
+				update.sessionUpdate === "tool_call"
+			) {
+				ledger.activePump.lastContentChunkAtMs = now;
+			}
 		}
 
 		// agy >= 1.5.10 streams the turns it takes on its own (a background task,
@@ -1373,18 +1509,77 @@ export class TurnCoordinator {
 			}
 
 			// 2b. 模式 A / Hybrid：镜像工具执行完毕，若用户在工具运行期间按下 Enter 发送了转向消息（steer），
-			// 立即在当前工具边界无损收口后台循环并以真实用户身份切入同一会话；否则无缝续接后台同一活跃 ACP Turn 队列。
+			// 在 agy-tools 模式下直接向同一会话发送原生 ACP 转向 `session/prompt`（不发送 `session/cancel`，保留后台任务与子代理）；
+			// 否则无缝续接后台同一活跃 ACP Turn 队列。
 			if (existing.activePump) {
+				this.clearSteerYieldTimer(existing.activePump);
 				const { trailingUsers } = this.collectRecentToolResultsAndSteeringUsers(visibleMessages);
+				if (trailingUsers.length > 0) {
+					this.pendingSteerInputs.delete(existing.piSessionKey);
+				}
 				if (trailingUsers.length > 0 && existing.toolMode === "agy-tools") {
-					// Thin client: agy owns the running turn. Cancelling it to cut in would
-					// also stop its background tasks and subagents, so the typed message
-					// waits and goes out as the next prompt when this agy turn ends.
-					existing.deferredSteerBlocks = [
-						...(existing.deferredSteerBlocks ?? []),
-						...convertUserMessagesToPromptBlocks(trailingUsers),
-					];
-					this.notifySteerDeferred();
+					const steerBlocks = convertUserMessagesToPromptBlocks(trailingUsers);
+					if (steerBlocks.length > 0) {
+						// Native ACP steering: agy acp accepts a second `session/prompt` on a running
+						// session, forwards it via SendUserMessage without cancelling background tasks
+						// or subagents, supersedes the previous prompt with `end_turn`, and streams
+						// the continuation on the new prompt.
+						const pump = existing.activePump;
+						existing.lastSelectedModelId = model.id;
+						await this.syncSessionModelAndMode(existing, model, options);
+						if (options?.signal?.aborted || writer.isTerminated) {
+							if (!writer.isTerminated) {
+								writer.fail("aborted", "Request aborted by user");
+							}
+							return;
+						}
+						if (existing.activePump !== pump) {
+							if (!existing.activePump && existing.conn.isAlive) {
+								await this.executePromptOnLedger(
+									existing,
+									steerBlocks,
+									visibleMessages,
+									writer,
+									model,
+									options,
+								);
+								return;
+							}
+							writer.fail("aborted", "Request aborted by user");
+							return;
+						}
+						pump.accountedOutputTokens = 0;
+						pump.intermediateStepCount = 0;
+						pump.lastAccountedWindowUsed = undefined;
+						pump.hasSqliteGenTelemetry = false;
+						pump.lastStepUsedSlicePool = false;
+						existing.pendingGenSlicePool = undefined;
+						const currentProjection = inspectTrafficOptProjectionState(visibleMessages);
+						pump.lastStepProjectionSynced =
+							currentProjection.projectionDigest === existing.syncedProjectionDigest;
+						writer.setResponseMetadata({
+							responseId: existing.agySessionId,
+							providerThinkingLevel: existing.appliedThoughtLevel,
+						});
+						const started = await this.startObservedSessionPrompt(
+							existing,
+							pump,
+							{
+								sessionId: existing.agySessionId,
+								prompt: steerBlocks,
+							},
+							writer,
+							model,
+							options,
+						);
+						if (!started) return;
+						writer.ensureStarted();
+						await this.consumePumpForSingleStep(existing, pump, writer, model, options);
+						if (!existing.activePump && existing.parkedCalls.size === 0) {
+							this.recordSyncedTranscript(existing, visibleMessages, writer.message);
+						}
+						return;
+					}
 				}
 				if (trailingUsers.length > 0 && existing.toolMode !== "agy-tools") {
 					this.abortLedgerTurnNonBlocking(existing);
@@ -3181,31 +3376,41 @@ export class TurnCoordinator {
 		outboundPayload: { sessionId: string; prompt: AcpPromptBlock[] },
 	): void {
 		this.httpMcpBridge.clearSessionCancelled(ledger.agySessionId);
-		ledger.lastActivityAtMs = Date.now();
+		const now = Date.now();
+		ledger.lastActivityAtMs = now;
 		ledger.anchoredTranscriptDigest = undefined;
+		const promptSeq = ++pump.promptSeq;
 		pump.finished = false;
 		pump.turnStartStepIdx = snapshotTurnStepWatermark(this.currentConfig, ledger.agySessionId);
 		if (ledger.lastPromptStartStepIdx === undefined) {
 			ledger.lastPromptStartStepIdx = pump.turnStartStepIdx;
 		}
-		pump.lastActivityAtMs = Date.now();
+		pump.lastActivityAtMs = now;
 
 		let trackedRef: Promise<void> | undefined;
 		const tracked = ledger.conn
 			.request<AcpPromptResponse>("session/prompt", outboundPayload)
 			.then((response) => {
+				if (pump.promptSeq !== promptSeq) {
+					// Superseded by a newer native ACP steer prompt on the same turn.
+					pump.queue.push({ kind: "prompt_superseded", promptSeq });
+					return;
+				}
 				pump.finished = true;
 				if (ledger.activePump === pump) {
 					this.mirrorBroker.completePendingCallsImplicitly(ledger.agySessionId);
 				}
-				pump.queue.push({ kind: "prompt_done", response });
+				pump.queue.push({ kind: "prompt_done", response, promptSeq });
 			})
 			.catch((error) => {
+				if (pump.promptSeq !== promptSeq) {
+					return;
+				}
 				pump.finished = true;
 				if (ledger.activePump === pump) {
 					this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "ACP prompt error");
 				}
-				pump.queue.push({ kind: "prompt_error", error });
+				pump.queue.push({ kind: "prompt_error", error, promptSeq });
 			})
 			.finally(() => {
 				ledger.lastActivityAtMs = Date.now();
@@ -3272,6 +3477,7 @@ export class TurnCoordinator {
 		const currentProjection = inspectTrafficOptProjectionState(visibleMessagesBeforeAssistant);
 		const isProjectionSynced = currentProjection.projectionDigest === ledger.syncedProjectionDigest;
 
+		const now = Date.now();
 		const pump: ActiveTurnPump = {
 			queue: new AsyncEventQueue<PumpQueueItem>(),
 			finished: false,
@@ -3287,7 +3493,10 @@ export class TurnCoordinator {
 			lastStepProjectionSynced: isProjectionSynced,
 			lastStepUsedSlicePool: false,
 			turnStartStepIdx: -1,
-			lastActivityAtMs: Date.now(),
+			lastActivityAtMs: now,
+			promptSeq: 0,
+			lastContentChunkAtMs: 0,
+			pendingSteerYield: false,
 		};
 		if (!(await this.startObservedSessionPrompt(ledger, pump, outboundPayload, writer, model, options))) return;
 
@@ -3385,40 +3594,10 @@ export class TurnCoordinator {
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let timedOut = false;
 		let pausedForBackground = false;
-		let fallbackWatcher: AgyActivityWatcher | undefined;
+		const fallbackWatcherRef: { current?: AgyActivityWatcher } = {};
 
-		const hasTurnBlockingBackgroundWork = (): boolean => {
-			if (!ledger.conn.isAlive || ledger.toolMode === "pi-tools") {
-				return false;
-			}
-			const fromController = this.turnBlockingWorkChecker?.(ledger.agySessionId);
-			if (fromController !== undefined) {
-				return fromController;
-			}
-			try {
-				if (!fallbackWatcher) {
-					fallbackWatcher = new AgyActivityWatcher({
-						agySessionId: ledger.agySessionId,
-						systemDir: path.join(
-							resolveAgyAppDataDir(this.currentConfig),
-							"brain",
-							ledger.agySessionId,
-							".system_generated",
-						),
-						isAlive: () => ledger.conn.isAlive,
-						onSnapshot: () => {},
-						onTurnFinished: () => {},
-					});
-				}
-				return fallbackWatcher.hasPendingWork({
-					includeDaemons: false,
-					includeParkedSwarm: false,
-					includeRunningTurns: false,
-				});
-			} catch {
-				return false;
-			}
-		};
+		const hasTurnBlockingBackgroundWork = (): boolean =>
+			this.hasTurnBlockingBackgroundWork(ledger, fallbackWatcherRef);
 
 		const scheduleCheck = (overrideDelayMs?: number) => {
 			if (waitController.signal.aborted) return;
@@ -3532,12 +3711,24 @@ export class TurnCoordinator {
 		options?: SimpleStreamOptions,
 	): Promise<void> {
 		const signal = options?.signal;
-		pump.lastActivityAtMs = Date.now();
+		const stepStartedAtMs = Date.now();
+		pump.lastActivityAtMs = stepStartedAtMs;
+		pump.lastContentChunkAtMs = stepStartedAtMs;
+
+		const queuedSteerCheck =
+			ledger.toolMode === "agy-tools" ? this.pendingSteerInputs.get(ledger.piSessionKey) : undefined;
+		if (queuedSteerCheck && !pump.finished) {
+			pump.pendingSteerYield = true;
+			pump.hasPendingSteerMessages = queuedSteerCheck;
+			this.scheduleSteerYieldCheck(ledger, pump, STEER_YIELD_MIN_DELAY_MS);
+		}
 
 		const abortCurrentTurnSync = () => {
 			this.abortLedgerTurnNonBlocking(ledger);
 		};
+		let needsSteerParagraphBreak = false;
 
+		try {
 		while (!writer.isTerminated) {
 			if (signal?.aborted) {
 				abortCurrentTurnSync();
@@ -3571,6 +3762,55 @@ export class TurnCoordinator {
 				return;
 			}
 
+			if (item.kind === "prompt_superseded") {
+				if (writer.message.content.some((b) => b.type === "text" && b.text.trim().length > 0)) {
+					needsSteerParagraphBreak = true;
+				}
+				continue;
+			}
+
+			if (item.kind === "steer_yield") {
+				if (signal?.aborted) {
+					abortCurrentTurnSync();
+					writer.fail("aborted", "Request aborted by user");
+					return;
+				}
+				if (pump.finished || pump.queue.peek() !== undefined) {
+					continue;
+				}
+				const stillPending = (): boolean => {
+					try {
+						return pump.hasPendingSteerMessages ? pump.hasPendingSteerMessages() : false;
+					} catch {
+						return false;
+					}
+				};
+				if (!stillPending()) {
+					continue;
+				}
+				let stepUsage: Usage;
+				if (writer.hasEmittedAnyDelta) {
+					stepUsage = await this.buildIntermediateStepUsage(ledger, pump, writer);
+					await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, { status: 200 });
+				} else {
+					stepUsage = createZeroUsage();
+				}
+				if (signal?.aborted) {
+					abortCurrentTurnSync();
+					writer.fail("aborted", "Request aborted by user");
+					return;
+				}
+				if (pump.finished || pump.queue.peek() !== undefined || !stillPending()) {
+					continue;
+				}
+				const { quotaError } = writer.finishTurn("end_turn", stepUsage);
+				if (quotaError) {
+					abortCurrentTurnSync();
+					writer.fail("error", `${QUOTA_EXCEEDED_ERROR}: ${quotaError}`);
+				}
+				return;
+			}
+
 			if (item.kind === "acp_update") {
 				const update = item.update;
 				if (options?.onProviderStreamEvent) {
@@ -3588,6 +3828,10 @@ export class TurnCoordinator {
 				if (update.sessionUpdate === "agent_message_chunk") {
 					this.mirrorBroker.completePendingCallsImplicitly(ledger.agySessionId);
 					if (update.content.type === "text") {
+						if (needsSteerParagraphBreak && update.content.text.trim().length > 0) {
+							needsSteerParagraphBreak = false;
+							writer.appendTextDelta("\n\n");
+						}
 						const { quotaError } = writer.appendTextDelta(update.content.text);
 						if (quotaError) {
 							await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, {
@@ -3729,6 +3973,13 @@ export class TurnCoordinator {
 			}
 
 			if (item.kind === "prompt_done") {
+				if (item.promptSeq !== pump.promptSeq) {
+					if (writer.message.content.some((b) => b.type === "text" && b.text.trim().length > 0)) {
+						needsSteerParagraphBreak = true;
+					}
+					continue;
+				}
+
 				this.mirrorBroker.completePendingCallsImplicitly(ledger.agySessionId);
 
 				if (ledger.windowSize) {
@@ -3737,7 +3988,6 @@ export class TurnCoordinator {
 				}
 
 				if (item.response.stopReason === "cancelled") {
-					this.dropDeferredSteer(ledger);
 					if (!signal?.aborted) {
 						await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, { status: 499 });
 					}
@@ -3757,7 +4007,6 @@ export class TurnCoordinator {
 					await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, {
 						status: refusalOutcome?.httpStatus ?? 429,
 					});
-					this.dropDeferredSteer(ledger);
 					ledger.announcedMirrorCallIds.clear();
 					this.finishActivePump(ledger);
 					writer.fail("error", refusalOutcome?.message ?? `${QUOTA_EXCEEDED_ERROR}.`);
@@ -3766,7 +4015,6 @@ export class TurnCoordinator {
 
 				if (pump.permissionDeclined && !writer.message.content.some((b) => b.type === "text" && b.text.trim())) {
 					await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, { status: 403 });
-					this.dropDeferredSteer(ledger);
 					ledger.announcedMirrorCallIds.clear();
 					this.finishActivePump(ledger);
 					writer.fail("error", pump.permissionDeclined);
@@ -3784,7 +4032,6 @@ export class TurnCoordinator {
 						await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, {
 							status: turnOutcome.httpStatus,
 						});
-						this.dropDeferredSteer(ledger);
 						ledger.announcedMirrorCallIds.clear();
 						this.finishActivePump(ledger);
 						writer.fail("error", turnOutcome.message);
@@ -3809,21 +4056,6 @@ export class TurnCoordinator {
 						prompt: [{ type: "text", text: "Continue from where you left off." }],
 					}, writer, model, options);
 					if (!started) return;
-					continue;
-				}
-
-				// Messages typed during the agy turn go out now, as the next prompt, and
-				// agy's answer continues this Pi step.
-				const deferredSteer = ledger.deferredSteerBlocks;
-				if (deferredSteer && deferredSteer.length > 0 && !signal?.aborted) {
-					ledger.deferredSteerBlocks = undefined;
-					if (writer.message.content.some((b) => b.type === "text" && b.text.trim().length > 0)) {
-						writer.appendTextDelta("\n\n");
-					}
-					this.startTrackedSessionPrompt(ledger, pump, {
-						sessionId: ledger.agySessionId,
-						prompt: deferredSteer,
-					});
 					continue;
 				}
 
@@ -3859,6 +4091,9 @@ export class TurnCoordinator {
 			}
 
 			if (item.kind === "prompt_error") {
+				if (item.promptSeq !== pump.promptSeq) {
+					continue;
+				}
 				const errMsg =
 					item.error instanceof Error ? item.error.message : String(item.error);
 				const statusMatch = /\b([45]\d\d)\b/.exec(errMsg);
@@ -3868,12 +4103,14 @@ export class TurnCoordinator {
 					});
 				}
 				this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "ACP prompt error");
-				this.dropDeferredSteer(ledger);
 				ledger.announcedMirrorCallIds.clear();
 				this.finishActivePump(ledger);
 				writer.fail(signal?.aborted ? "aborted" : "error", errMsg);
 				return;
 			}
+		}
+		} finally {
+			this.clearSteerYieldTimer(pump);
 		}
 	}
 
@@ -4655,6 +4892,8 @@ export class TurnCoordinator {
 		ledger.parkedCalls.clear();
 		ledger.detachedCallIds.clear();
 		ledger.announcedMirrorCallIds.clear();
+		this.clearSteerYieldTimer(ledger.activePump);
+		this.pendingSteerInputs.delete(ledger.piSessionKey);
 		ledger.activePump = undefined;
 		ledger.inFlightPrompt = undefined;
 

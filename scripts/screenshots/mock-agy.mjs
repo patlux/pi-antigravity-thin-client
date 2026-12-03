@@ -336,6 +336,7 @@ async function scenarioSubagents(sid, conv, requestId) {
 }
 
 async function scenarioTests(sid, conv, requestId) {
+	conv.activePromptId = requestId;
 	await stream(sid, "agent_thought_chunk", "I'll run the test suite and wait for the result.");
 	const command = "npm test";
 	conv.planner({ calls: [{ name: "run_command", args: { CommandLine: command, toolSummary: "Run the test suite" } }] });
@@ -351,17 +352,31 @@ async function scenarioTests(sid, conv, requestId) {
 		title: command,
 		content: [{ type: "content", content: { type: "text", text: output } }],
 	});
+	// Give Pi a brief moment to deliver any queued steering prompt natively before replying.
+	await sleep(200);
+	if (conv.activePromptId !== requestId) return;
 	const answer = "The test suite is green: 68 passed, 0 failed.";
 	await stream(sid, "agent_message_chunk", answer);
 	conv.planner({ text: answer });
-	finish(requestId);
+	if (conv.activePromptId === requestId) {
+		conv.activePromptId = undefined;
+		finish(requestId);
+	}
 }
 
 async function scenarioFollowUp(sid, conv, requestId) {
+	const supersededId = conv.activePromptId;
+	conv.activePromptId = requestId;
+	if (supersededId !== undefined && supersededId !== requestId) {
+		finish(supersededId);
+	}
 	const answer = "There are **90 tests**: 68 passed, 22 skipped (features this fork turns off), none failed.";
 	await stream(sid, "agent_message_chunk", answer);
 	conv.planner({ text: answer });
-	finish(requestId);
+	if (conv.activePromptId === requestId) {
+		conv.activePromptId = undefined;
+		finish(requestId);
+	}
 }
 
 async function handlePrompt(msg) {

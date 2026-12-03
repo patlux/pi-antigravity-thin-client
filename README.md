@@ -106,11 +106,11 @@ The `invoke_subagent` tool card names the subagent's role, model with reasoning 
 
 ### Messages typed while Antigravity works
 
-They do not cancel the running Antigravity turn, because a cancel would also stop its background tasks and subagents. The message waits and goes out as the next prompt when the turn ends. Esc still cancels.
+Enter queues a steering message in Pi and sends it directly to the running Antigravity turn via ACP (`session/prompt` without `session/cancel`), so Antigravity picks it up right away without stopping running background tasks or subagents. Option+Enter / Alt+Enter queues a follow-up message for after the turn finishes, and Esc still cancels.
 
 ![A message typed during a running command waits in Pi's queue](https://raw.githubusercontent.com/patlux/pi-antigravity-thin-client/main/assets/screenshots/steering-queued.png)
 
-![The message went out after the turn ended, and Antigravity answers it](https://raw.githubusercontent.com/patlux/pi-antigravity-thin-client/main/assets/screenshots/steering-sent.png)
+![The steering message goes out right after the running command finishes, and Antigravity answers it](https://raw.githubusercontent.com/patlux/pi-antigravity-thin-client/main/assets/screenshots/steering-sent.png)
 
 ### Details
 

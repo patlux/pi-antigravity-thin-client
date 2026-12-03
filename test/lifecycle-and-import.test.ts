@@ -1441,4 +1441,31 @@ describe("/agy sessions import fixes", () => {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});
+
+	it("input hook keeps Pi steering/followUp intact by always returning continue", async () => {
+		const harness = createExtensionHarness();
+		antigravityBridgeExtension(harness.pi);
+		const ui = createUiContext({ cwd: process.cwd(), piSessionId: "pi-input-steer" });
+		try {
+			const inputHandlers = harness.handlers.get("input") ?? [];
+			assert.ok(inputHandlers.length > 0, "input hook should be registered");
+
+			for (const handler of inputHandlers) {
+				const steerRes = await handler(
+					{ type: "input", text: "Check README too", source: "interactive", streamingBehavior: "steer" },
+					ui.ctx,
+				);
+				assert.deepEqual(steerRes, { action: "continue" });
+
+				const followUpRes = await handler(
+					{ type: "input", text: "After you finish", source: "interactive", streamingBehavior: "followUp" },
+					ui.ctx,
+				);
+				assert.deepEqual(followUpRes, { action: "continue" });
+			}
+			assert.equal(ui.ui.notes.length, 0);
+		} finally {
+			await harness.emit("session_shutdown", {}, ui.ctx);
+		}
+	});
 });

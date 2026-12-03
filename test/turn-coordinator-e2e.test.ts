@@ -250,17 +250,25 @@ rl.on("line", async (line) => {
   if (msg.method === "session/prompt") {
     const { sessionId, prompt } = msg.params;
     const sess = sessions.get(sessionId);
+    const lastBlockText = prompt?.[prompt.length - 1]?.text || "";
+    const isNativeSteerPrompt =
+      isModeA &&
+      (lastBlockText === "STEER_REPLY" ||
+        lastBlockText === "STEER_NOW" ||
+        lastBlockText === "STEER_NOW_CHAIN" ||
+        lastBlockText === "STEER_NOW_2" ||
+        lastBlockText === "STEER_BG" ||
+        lastBlockText === "STEER_HANG");
 
     // 模拟真实 agy acp 协议约束：同一会话若上一轮 session/prompt 尚未结算就收到重叠 session/prompt，
-    // 立即令旧请求提前返回 end_turn 并挂死新请求，确保测试能严格拦截任何并发抢占回归！
-    if (sess?.inFlightPromptId !== undefined) {
+    // 在 pi-tools 模式下立即令旧请求提前返回 end_turn 并挂死新请求，确保测试能严格拦截任何并发抢占回归；
+    // 在 agy-tools 模式下，真实 agy acp 支持以第二条 session/prompt 原生转向运行中的轮次。
+    if (sess?.inFlightPromptId !== undefined && !isNativeSteerPrompt) {
       const oldId = sess.inFlightPromptId;
       sess.inFlightPromptId = msg.id;
       send({ jsonrpc: "2.0", id: oldId, result: { stopReason: "end_turn" } });
       return;
     }
-
-    const lastBlockText = prompt?.[prompt.length - 1]?.text || "";
 
     const startsUpstreamBatch = lastBlockText === "TRIGGER_UPSTREAM_BATCH" || lastBlockText === "TRIGGER_UPSTREAM_PARTIAL_BATCH";
     if (seedTemplateDbOnNew && sess && (startsUpstreamBatch ||
@@ -325,12 +333,179 @@ rl.on("line", async (line) => {
     }
 
     if (lastBlockText === "STEER_REPLY") {
+      if (sess && sess.inFlightPromptId !== undefined && sess.inFlightPromptId !== msg.id) {
+        const supersededId = sess.inFlightPromptId;
+        sess.inFlightPromptId = msg.id;
+        send({ jsonrpc: "2.0", id: supersededId, result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 15 } } });
+      }
       send({
         jsonrpc: "2.0",
         method: "session/update",
         params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Steer handled." } } }
       });
+      if (sess && sess.inFlightPromptId === msg.id) sess.inFlightPromptId = undefined;
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (lastBlockText === "NATIVE_STEER_TOOL" && sess) {
+      sess.inFlightPromptId = msg.id;
+      sess.cancelablePromptId = msg.id;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "native_steer_1",
+            name: "run_command",
+            title: "npm test",
+            kind: "execute",
+            status: "in_progress",
+            rawInput: { CommandLine: "npm test" }
+          }
+        }
+      });
+      setTimeout(() => {
+        if (sess.inFlightPromptId !== msg.id) return;
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "native_steer_1",
+              status: "completed",
+              kind: "execute",
+              title: "npm test",
+              content: [{ type: "content", content: { type: "text", text: "68 passed" } }]
+            }
+          }
+        });
+        // Keep session/prompt open (like agy >= 1.5.20 waiting on next step / background work)
+        // until a native ACP steer prompt supersedes it or session/cancel aborts it.
+      }, 15);
+      return;
+    }
+
+    if (lastBlockText === "WAIT_BG_SUBAGENT" && sess) {
+      sess.inFlightPromptId = msg.id;
+      sess.cancelablePromptId = msg.id;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Started subagent." } } }
+      });
+      // Stay open until native ACP steer supersedes this prompt or session/cancel aborts it.
+      return;
+    }
+
+    if (lastBlockText === "WAIT_NO_BG_FINISH" && sess) {
+      sess.inFlightPromptId = msg.id;
+      sess.cancelablePromptId = msg.id;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Working... " } } }
+      });
+      setTimeout(() => {
+        if (sess.inFlightPromptId !== msg.id) return;
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Finished normally." } } }
+        });
+        sess.inFlightPromptId = undefined;
+        sess.cancelablePromptId = undefined;
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 120, outputTokens: 25 } } });
+      }, 120);
+      return;
+    }
+
+    if (
+      (lastBlockText === "STEER_NOW" ||
+        lastBlockText === "STEER_NOW_CHAIN" ||
+        lastBlockText === "STEER_NOW_2" ||
+        lastBlockText === "STEER_BG" ||
+        lastBlockText === "STEER_HANG") &&
+      sess
+    ) {
+      const supersededId = sess.inFlightPromptId;
+      sess.inFlightPromptId = msg.id;
+      sess.cancelablePromptId = msg.id;
+      if (supersededId !== undefined && supersededId !== msg.id) {
+        // Native agy acp FinishSteer: supersede the prior prompt immediately with end_turn.
+        send({
+          jsonrpc: "2.0",
+          id: supersededId,
+          result: { stopReason: "end_turn", usage: { inputTokens: 110, outputTokens: 18 } }
+        });
+      }
+      if (lastBlockText === "STEER_NOW_CHAIN") {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "native_steer_2",
+              name: "run_command",
+              title: "npm run lint",
+              kind: "execute",
+              status: "in_progress",
+              rawInput: { CommandLine: "npm run lint" }
+            }
+          }
+        });
+        setTimeout(() => {
+          if (sess.inFlightPromptId !== msg.id) return;
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "native_steer_2",
+                status: "completed",
+                kind: "execute",
+                title: "npm run lint",
+                content: [{ type: "content", content: { type: "text", text: "lint ok" } }]
+              }
+            }
+          });
+        }, 15);
+        return;
+      }
+      if (lastBlockText === "STEER_HANG") {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Working on steer..." } } }
+        });
+        return;
+      }
+      const replyText =
+        lastBlockText === "STEER_BG"
+          ? "Answered while subagent runs."
+          : lastBlockText === "STEER_NOW_2"
+            ? "Second steer handled."
+            : "Steered immediately.";
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: replyText } } }
+      });
+      sess.inFlightPromptId = undefined;
+      sess.cancelablePromptId = undefined;
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn", usage: { inputTokens: 150, outputTokens: 30 } }
+      });
       return;
     }
 
@@ -1834,7 +2009,7 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		}
 	});
 
-	it("thin client: a message typed during an agy turn waits for the turn instead of cancelling it", async () => {
+	it("thin client: a steering message goes out natively via session/prompt without cancelling or notifying (race where prior prompt just finished)", async () => {
 		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-e2e-steer-a-"));
 		const binPath = writeMockAgyExecutable(tmpRoot);
 		const cfg: BridgeConfig = {
@@ -1899,7 +2074,266 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 				prompts.map((c) => (c && typeof c === "object" && "text" in c ? c.text : undefined)),
 				["Update src/app.ts", "STEER_REPLY"],
 			);
-			assert.equal(notes.length, 1);
+			assert.equal(notes.length, 0, "native ACP steering must not show deferred-steer toast");
+		} finally {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("thin client: steers an in-flight agy turn immediately at tool boundaries (including chained steers) without session/cancel", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-e2e-native-steer-"));
+		const binPath = writeMockAgyExecutable(tmpRoot);
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "agy-tools",
+			agyBin: binPath,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		};
+		const pm = new AcpProcessManager();
+		const broker = new AgyTurnMirrorBroker();
+		const coord = new TurnCoordinator(createStubPiApi(), pm, broker, cfg);
+		const notes: string[] = [];
+		const ctx = interactiveToolContext(tmpRoot);
+		ctx.ui.notify = (message: string) => {
+			notes.push(message);
+		};
+		coord.setActiveContext(ctx);
+		const mirrorTools = createAgyMirrorToolDefinitions(broker);
+		const tools = mirrorTools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }));
+
+		try {
+			const first: UserMessage = { role: "user", content: "NATIVE_STEER_TOOL", timestamp: 1 };
+			const msg1 = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [first], tools }), { sessionId: "pi-sess-native-steer" })
+				.result();
+			assert.equal(msg1.stopReason, "toolUse");
+			const call1 = msg1.content.find((c): c is ToolCall => c.type === "toolCall");
+			assert.ok(call1);
+			const bashTool = mirrorTools.find((t) => t.name === "agy_bash");
+			assert.ok(bashTool);
+			const toolRes1 = await bashTool.execute(call1.id, call1.arguments, undefined, undefined, ctx);
+
+			// First prompt is still open on agy. Deliver a first steer that runs another tool and stays open.
+			const steer1: UserMessage = { role: "user", content: "STEER_NOW_CHAIN", timestamp: 3 };
+			const msg2 = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({
+						messages: [
+							first,
+							msg1,
+							{ role: "toolResult", toolCallId: call1.id, toolName: "agy_bash", content: toolRes1.content, isError: false, timestamp: 2 },
+							steer1,
+						],
+						tools,
+					}),
+					{ sessionId: "pi-sess-native-steer" },
+				)
+				.result();
+			assert.equal(msg2.stopReason, "toolUse");
+			const call2 = msg2.content.find((c): c is ToolCall => c.type === "toolCall");
+			assert.ok(call2);
+			const toolRes2 = await bashTool.execute(call2.id, call2.arguments, undefined, undefined, ctx);
+
+			// Second steer supersedes the first steer prompt and finishes cleanly.
+			const steer2: UserMessage = { role: "user", content: "STEER_NOW_2", timestamp: 5 };
+			const msg3 = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({
+						messages: [
+							first,
+							msg1,
+							{ role: "toolResult", toolCallId: call1.id, toolName: "agy_bash", content: toolRes1.content, isError: false, timestamp: 2 },
+							steer1,
+							msg2,
+							{ role: "toolResult", toolCallId: call2.id, toolName: "agy_bash", content: toolRes2.content, isError: false, timestamp: 4 },
+							steer2,
+						],
+						tools,
+					}),
+					{ sessionId: "pi-sess-native-steer" },
+				)
+				.result();
+
+			assert.equal(msg3.stopReason, "stop");
+			const text3 = msg3.content.filter((c) => c.type === "text").map((c) => c.text).join("");
+			assert.equal(text3, "Second steer handled.");
+			const calls = fs
+				.readFileSync(path.join(tmpRoot, "mock-calls.log"), "utf8")
+				.trim()
+				.split("\n")
+				.map((line): unknown => JSON.parse(line));
+			const methods = calls.map((c) => (c && typeof c === "object" && "method" in c ? c.method : undefined));
+			assert.equal(methods.includes("session/cancel"), false, "native ACP steering must not send session/cancel");
+			const prompts = calls.filter((c) => c && typeof c === "object" && "method" in c && c.method === "session/prompt");
+			assert.deepEqual(
+				prompts.map((c) => (c && typeof c === "object" && "text" in c ? c.text : undefined)),
+				["NATIVE_STEER_TOOL", "STEER_NOW_CHAIN", "STEER_NOW_2"],
+			);
+			assert.equal(notes.length, 0);
+		} finally {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("thin client: yields a background-waiting stream step when Pi queues a steer so agy receives it right away", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-e2e-steer-bg-"));
+		const binPath = writeMockAgyExecutable(tmpRoot);
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "agy-tools",
+			agyBin: binPath,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		};
+		const pm = new AcpProcessManager();
+		const broker = new AgyTurnMirrorBroker();
+		const coord = new TurnCoordinator(createStubPiApi(), pm, broker, cfg);
+		const notes: string[] = [];
+		const ctx = interactiveToolContext(tmpRoot);
+		ctx.ui.notify = (message: string) => {
+			notes.push(message);
+		};
+		coord.setActiveContext(ctx);
+		coord.setSteerYieldQuietMs(40);
+		coord.setTurnBlockingWorkChecker(() => true);
+		const mirrorTools = createAgyMirrorToolDefinitions(broker);
+		const tools = mirrorTools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }));
+
+		try {
+			const first: UserMessage = { role: "user", content: "WAIT_BG_SUBAGENT", timestamp: 1 };
+			const stream1 = coord.streamSimple(
+				TEST_MODEL,
+				normalizeContext({ messages: [first], tools }),
+				{ sessionId: "pi-sess-steer-bg" },
+			);
+			let pendingSteer = true;
+			let notified = false;
+			for await (const ev of stream1) {
+				if (!notified && ev.type === "text_delta" && ev.delta.includes("Started subagent.")) {
+					notified = true;
+					coord.notifySteerInputQueued("pi-sess-steer-bg", () => pendingSteer);
+				}
+			}
+
+			const msg1 = await stream1.result();
+			assert.equal(msg1.stopReason, "stop");
+			const text1 = msg1.content.filter((c) => c.type === "text").map((c) => c.text).join("");
+			assert.equal(text1, "Started subagent.");
+			const agyId = coord.getTelemetrySnapshot("pi-sess-steer-bg").agySessionId;
+			assert.ok(agyId);
+			assert.equal(coord.isAgyTurnActive(agyId), true, "active pump stays alive across steer yield");
+
+			// Pi drains the steering queue and immediately calls streamSimple with the user message.
+			pendingSteer = false;
+			const steer: UserMessage = { role: "user", content: "STEER_BG", timestamp: 2 };
+			const msg2 = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({ messages: [first, msg1, steer], tools }),
+					{ sessionId: "pi-sess-steer-bg" },
+				)
+				.result();
+			assert.equal(msg2.stopReason, "stop");
+			const text2 = msg2.content.filter((c) => c.type === "text").map((c) => c.text).join("");
+			assert.equal(text2, "Answered while subagent runs.");
+			assert.equal(coord.isAgyTurnActive(agyId), false);
+
+			const calls = fs
+				.readFileSync(path.join(tmpRoot, "mock-calls.log"), "utf8")
+				.trim()
+				.split("\n")
+				.map((line): unknown => JSON.parse(line));
+			const methods = calls.map((c) => (c && typeof c === "object" && "method" in c ? c.method : undefined));
+			assert.equal(methods.includes("session/cancel"), false, "background steer must not cancel running subagents");
+			const prompts = calls.filter((c) => c && typeof c === "object" && "method" in c && c.method === "session/prompt");
+			assert.deepEqual(
+				prompts.map((c) => (c && typeof c === "object" && "text" in c ? c.text : undefined)),
+				["WAIT_BG_SUBAGENT", "STEER_BG"],
+			);
+			assert.equal(notes.length, 0);
+		} finally {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("thin client: does not yield mid-generation when no background work runs or when the steer queue was cleared", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-e2e-steer-guard-"));
+		const binPath = writeMockAgyExecutable(tmpRoot);
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "agy-tools",
+			agyBin: binPath,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		};
+		const pm = new AcpProcessManager();
+		const broker = new AgyTurnMirrorBroker();
+		const coord = new TurnCoordinator(createStubPiApi(), pm, broker, cfg);
+		const ctx = interactiveToolContext(tmpRoot);
+		coord.setActiveContext(ctx);
+		coord.setSteerYieldQuietMs(20);
+		let bgRunning = false;
+		coord.setTurnBlockingWorkChecker(() => bgRunning);
+		const mirrorTools = createAgyMirrorToolDefinitions(broker);
+		const tools = mirrorTools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }));
+
+		try {
+			// 1. No background work: steer notification must NOT cut the in-flight response mid-sentence.
+			const p1: UserMessage = { role: "user", content: "WAIT_NO_BG_FINISH", timestamp: 1 };
+			const stream1 = coord.streamSimple(
+				TEST_MODEL,
+				normalizeContext({ messages: [p1], tools }),
+				{ sessionId: "pi-sess-steer-guard" },
+			);
+			let notified1 = false;
+			for await (const ev of stream1) {
+				if (!notified1 && ev.type === "text_delta") {
+					notified1 = true;
+					coord.notifySteerInputQueued("pi-sess-steer-guard", () => true);
+				}
+			}
+			const res1 = await stream1.result();
+			assert.equal(res1.stopReason, "stop");
+			const text1 = res1.content.filter((c) => c.type === "text").map((c) => c.text).join("");
+			assert.equal(text1, "Working... Finished normally.");
+
+			// 2. Background work IS running, but queue was cleared (e.g. Option+Up or another extension handled input): must NOT yield.
+			bgRunning = true;
+			const p2: UserMessage = { role: "user", content: "WAIT_BG_SUBAGENT", timestamp: 2 };
+			const ac = new AbortController();
+			const stream2 = coord.streamSimple(
+				TEST_MODEL,
+				normalizeContext({ messages: [p1, res1, p2], tools }),
+				{ sessionId: "pi-sess-steer-guard", signal: ac.signal },
+			);
+			const step2 = stream2.result();
+			let settledEarly = false;
+			step2.then(() => {
+				settledEarly = true;
+			}, () => {
+				settledEarly = true;
+			});
+			for await (const ev of stream2) {
+				if (ev.type === "text_delta" && ev.delta.includes("Started subagent.")) {
+					coord.notifySteerInputQueued("pi-sess-steer-guard", () => false);
+					await new Promise((r) => setTimeout(r, 90));
+					assert.equal(settledEarly, false, "cleared steer queue must not yield the active turn");
+
+					// Esc / abort still cancels cleanly without a dropped-steer warning.
+					const notes: string[] = [];
+					ctx.ui.notify = (message: string) => {
+						notes.push(message);
+					};
+					ac.abort();
+					const res2 = await step2;
+					assert.equal(res2.stopReason, "aborted");
+					assert.equal(notes.length, 0);
+					break;
+				}
+			}
 		} finally {
 			await coord.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
