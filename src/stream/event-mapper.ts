@@ -29,10 +29,20 @@ const LEGACY_ATTEMPT_QUOTA_REGEX =
  */
 const TRANSIENT_API_RETRY_LINE_REGEX = /^\s*⚠\s*API error\s*\(attempt\s+\d+\):\s*.+$/i;
 
+/**
+ * Matches AGY's injected 503 high-traffic capacity warning banner (e.g.
+ * `⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): ...)`).
+ * Stripped from assistant text outside code fences so it neither pollutes recovered replies
+ * nor duplicates the structured turn outcome error reported from AGY's trajectory log.
+ */
+const TRANSIENT_HIGH_TRAFFIC_LINE_REGEX =
+	/^\s*⚠\s*Our servers are experiencing high traffic right now[^(\n]*\(\s*UNAVAILABLE\s*\(code\s*503\):\s*.+\)\s*$/i;
+
 const SUSPICIOUS_LINE_PREFIXES = [
 	"⚠",
 	"⚠ RESOURCE_EXHAUSTED",
 	"⚠ API error",
+	"⚠ Our servers are experiencing high traffic",
 ];
 
 const CJK_CHARS_REGEX = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/g;
@@ -53,7 +63,10 @@ function isQuotaExhaustedLine(line: string): boolean {
 function isTransientApiRetryLine(line: string): boolean {
 	const trimmed = line.trim();
 	if (!trimmed) return false;
-	return !isQuotaExhaustedLine(trimmed) && TRANSIENT_API_RETRY_LINE_REGEX.test(trimmed);
+	return (
+		!isQuotaExhaustedLine(trimmed) &&
+		(TRANSIENT_API_RETRY_LINE_REGEX.test(trimmed) || TRANSIENT_HIGH_TRAFFIC_LINE_REGEX.test(trimmed))
+	);
 }
 
 function mightBecomeFenceOrQuotaLine(lineStartFragment: string, inFenceBlock: boolean): boolean {

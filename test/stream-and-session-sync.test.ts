@@ -1201,6 +1201,34 @@ describe("会话摘要、历史重放与 SQLite 只读快照分叉", () => {
 		const fp = fenceFilter.push("```\n⚠ API error (attempt 1): stream reading error: unexpected EOF\n```\n");
 		assert.ok(fp.safeText.includes("unexpected EOF"), "代码块中的告警示例文本应完整保留");
 
+		// 1b. QuotaSoftErrorFilter: strip AGY 503 high-traffic capacity banners (split across chunks or trailing at flush)
+		// while preserving fenced code block and inline examples.
+		const highTrafficBanner =
+			"⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-xhigh on the server)";
+		const trafficFilter = new QuotaSoftErrorFilter();
+		const t1 = trafficFilter.push("Before\n⚠ Our servers are experiencing high traffic right now, ");
+		assert.equal(t1.safeText, "Before\n");
+		assert.equal(t1.quotaError, undefined);
+		const t2 = trafficFilter.push(
+			"please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-xhigh on the server)\nAfter\n",
+		);
+		assert.equal(t2.safeText, "After\n");
+		assert.equal(t2.quotaError, undefined);
+
+		const flushTrafficFilter = new QuotaSoftErrorFilter();
+		const ft1 = flushTrafficFilter.push(highTrafficBanner);
+		assert.equal(ft1.safeText, "");
+		assert.equal(ft1.quotaError, undefined);
+		const ft2 = flushTrafficFilter.flush();
+		assert.equal(ft2.safeText, "");
+		assert.equal(ft2.quotaError, undefined);
+
+		const fencedTrafficFilter = new QuotaSoftErrorFilter();
+		const fct = fencedTrafficFilter.push(`\`\`\`\n${highTrafficBanner}\n\`\`\`\nInline: ${highTrafficBanner}\n`);
+		assert.equal(fct.quotaError, undefined);
+		assert.ok(fct.safeText.includes("No capacity available"));
+		assert.ok(fct.safeText.includes("Inline: ⚠ Our servers"));
+
 		// 2. readSqliteGenerationUsagesSince 排除 status=6/7/8 失败或未完结步 & waitForSqliteToolStepsSettled 等待 status=2
 		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-status2-settled-"));
 		try {
