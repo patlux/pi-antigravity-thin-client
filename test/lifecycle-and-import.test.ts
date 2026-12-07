@@ -746,6 +746,86 @@ describe("extension lifecycle hooks (src/index.ts)", () => {
 		}
 	});
 
+	it("refreshModels reuses a fresh disk cache without spawning agy and respects the probe lock when stale", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-refresh-cache-"));
+		const agentDir = path.join(root, "agent");
+		const geminiDir = path.join(root, ".gemini");
+		const cacheDir = path.join(agentDir, "cache");
+		const cacheFile = path.join(cacheDir, "antigravity-models.json");
+		const marker = path.join(root, "spawned.log");
+		fs.mkdirSync(cacheDir, { recursive: true });
+		fs.writeFileSync(
+			cacheFile,
+			JSON.stringify({
+				version: 1,
+				updatedAt: Date.now(),
+				models: [{ ...TEST_MODEL, type: "chat" }],
+				modelEfforts: { "gemini-4-neon": ["high"] },
+			}),
+		);
+		const recordingBin = writeExecutableScript(
+			root,
+			"recording-agy",
+			`import * as fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(marker)}, "spawned\\n");\nprocess.exit(1);\n`,
+		);
+
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const prevBin = process.env.PI_AGY_BIN;
+		const prevGemini = process.env.PI_AGY_GEMINI_DIR;
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		process.env.PI_AGY_BIN = recordingBin;
+		process.env.PI_AGY_GEMINI_DIR = geminiDir;
+
+		const harness = createExtensionHarness();
+		antigravityBridgeExtension(harness.pi);
+		const provider = harness.providers.get(ANTIGRAVITY_PROVIDER_ID);
+
+		try {
+			assert.ok(provider?.refreshModels);
+			const fresh = await provider.refreshModels({
+				allowNetwork: true,
+				force: false,
+				signal: new AbortController().signal,
+				publish: async () => true,
+			});
+			assert.equal(fresh.length, 1);
+			assert.equal(fs.existsSync(marker), false, "fresh disk cache must not spawn agy acp");
+
+			// Make cache stale and hold the cross-process lock: non-forced refresh must not stampede.
+			fs.writeFileSync(
+				cacheFile,
+				JSON.stringify({
+					version: 1,
+					updatedAt: Date.now() - 24 * 60 * 60 * 1000,
+					models: [{ ...TEST_MODEL, type: "chat" }],
+					modelEfforts: { "gemini-4-neon": ["high"] },
+				}),
+			);
+			fs.writeFileSync(
+				`${cacheFile}.probe.lock`,
+				JSON.stringify({ pid: process.pid, startedAt: Date.now() }),
+			);
+			const locked = await provider.refreshModels({
+				allowNetwork: true,
+				force: false,
+				signal: new AbortController().signal,
+				publish: async () => true,
+			});
+			assert.equal(locked.length, 1);
+			assert.equal(fs.existsSync(marker), false, "held probe lock must prevent duplicate spawns");
+		} finally {
+			const dummy = createUiContext({ cwd: root, piSessionId: "shutdown" });
+			await harness.emit("session_shutdown", {}, dummy.ctx);
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			if (prevBin === undefined) delete process.env.PI_AGY_BIN;
+			else process.env.PI_AGY_BIN = prevBin;
+			if (prevGemini === undefined) delete process.env.PI_AGY_GEMINI_DIR;
+			else process.env.PI_AGY_GEMINI_DIR = prevGemini;
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("warns on session_start about an antigravity.json it cannot parse, but only with a UI", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-broken-config-"));
 		const agentDir = path.join(root, "agent");

@@ -672,17 +672,19 @@ export async function probeLiveAntigravityCatalog(
 	if (!inFlight) {
 		const targetState = state;
 		inFlight = (async () => {
+			const hadPooledConn = processManager.hasPooledConnection(config, undefined);
 			const conn = await processManager.acquire(config, undefined);
-			const sessionRes = await conn.request<AcpSessionNewResult>(
-				"session/new",
-				{
-					cwd,
-					mcpServers: [],
-				},
-				{ timeoutMs: 20_000 },
-			);
-
+			let sessionRes: AcpSessionNewResult | undefined;
 			try {
+				sessionRes = await conn.request<AcpSessionNewResult>(
+					"session/new",
+					{
+						cwd,
+						mcpServers: [],
+					},
+					{ timeoutMs: 20_000 },
+				);
+
 				const probedEffortsByModel = await probePerModelThoughtLevels(conn, sessionRes);
 				const { models, modelEfforts } = aggregateAcpModels(
 					sessionRes.models?.availableModels ?? [],
@@ -701,9 +703,13 @@ export async function probeLiveAntigravityCatalog(
 				targetState.lastAt = Date.now();
 				return snapshot;
 			} finally {
-				if (sessionRes.sessionId) {
+				if (sessionRes?.sessionId) {
 					await conn.closeSessionSafe(sessionRes.sessionId);
 					removeEmptyProbeSessionFiles(config, sessionRes.sessionId);
+				}
+				// Fork: a process spawned purely for catalog probing should not stay pooled idle for 30 min.
+				if (!hadPooledConn && !conn.hasOpenWork) {
+					await processManager.evict(conn);
 				}
 			}
 		})().finally(() => {

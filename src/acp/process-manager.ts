@@ -989,6 +989,25 @@ export class AcpProcessManager {
 	private readonly lastAcquiredAtMs = new Map<AcpClientConnection, number>();
 	private sharedHandlers: AcpServerHandlers = {};
 	private disposeEpoch = 0;
+	private onProcessAcquired?: () => void;
+
+	setOnProcessAcquired(listener: (() => void) | undefined): void {
+		this.onProcessAcquired = listener;
+	}
+
+	get hasLiveProcesses(): boolean {
+		return this.pool.size > 0 || this.initializingConns.size > 0;
+	}
+
+	hasPooledConnection(
+		config: BridgeConfig,
+		profileOverride?: Partial<AcpProcessProfile>,
+	): boolean {
+		const baseProfile = resolveProcessProfileForConfig(config);
+		const profile: AcpProcessProfile = { ...baseProfile, ...profileOverride };
+		const key = buildProfileKey(profile);
+		return Boolean(this.pool.get(key)?.isAlive || this.initializing.has(key));
+	}
 
 	setHandlers(handlers: AcpServerHandlers): void {
 		this.sharedHandlers = handlers;
@@ -1026,6 +1045,7 @@ export class AcpProcessManager {
 		if (existing?.isAlive) {
 			this.lastAcquiredAtMs.set(existing, Date.now());
 			await existing.ensureInitialized(signal);
+			this.onProcessAcquired?.();
 			return existing;
 		}
 
@@ -1044,6 +1064,7 @@ export class AcpProcessManager {
 					}
 					this.pool.set(key, conn);
 					this.lastAcquiredAtMs.set(conn, Date.now());
+					this.onProcessAcquired?.();
 					return conn;
 				} catch (error) {
 					await conn.dispose();

@@ -811,11 +811,12 @@ rl.on("line", (line) => {
 				{ configId: "selected_model", value: "gemini-pro-orchestrator" },
 			]);
 
-			// Full temporary session cleanup
+			// Full temporary session cleanup and immediate eviction of the standalone probe process
 			assert.equal(fs.existsSync(path.join(appDataDir, "conversations", "probe-efforts-1.db")), false);
 			assert.equal(fs.existsSync(path.join(appDataDir, "conversations", "probe-efforts-1.meta")), false);
 			assert.equal(fs.existsSync(path.join(appDataDir, "brain", "probe-efforts-1")), false);
 			assert.equal(fs.existsSync(path.join(appDataDir, "annotations", "probe-efforts-1.pbtxt")), false);
+			assert.equal(pm.hasLiveProcesses, false, "standalone catalog probe evicts its temporary agy process");
 		} finally {
 			await pm.disposeAll();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });

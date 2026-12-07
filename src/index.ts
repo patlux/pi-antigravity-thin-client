@@ -25,14 +25,17 @@ import {
 	ANTIGRAVITY_BASE_URL,
 	ANTIGRAVITY_PROVIDER_ID,
 	type ChatModelConfig,
+	type DiscoveredCatalogSnapshot,
 	getSeedModels,
 	probeLiveAntigravityCatalog,
 	readCachedCatalog,
 } from "./catalog/model-discovery.ts";
+import { tryAcquireCatalogProbeLock } from "./catalog/probe-lock.ts";
 import {
 	describeBridgeConfigFileProblem,
 	findBridgeConfigFileProblems,
 	loadBridgeConfig,
+	resolveModelCachePath,
 	resolvePiAgentDir,
 } from "./config.ts";
 import { discoverAgySkillDirectoriesForPi } from "./session/customization-mounter.ts";
@@ -113,8 +116,35 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	const coordinator = new TurnCoordinator(pi, processManager, mirrorBroker, currentConfig);
 	const toolActivation = new ToolActivationController(pi);
 	// Fork: stop agy processes of quiet sessions (stale MCP sign-ins, see idle-release.ts).
-	const idleReleaser = new IdleAgyReleaser(coordinator, () => coordinator.config.idleReleaseMinutes);
-	idleReleaser.start();
+	// Demand-driven: the 60s sweep timer only runs while at least one agy process is live.
+	const idleReleaser = new IdleAgyReleaser(
+		coordinator,
+		() => coordinator.config.idleReleaseMinutes,
+		() => processManager.hasLiveProcesses,
+	);
+	processManager.setOnProcessAcquired(() => {
+		idleReleaser.ensureRunning();
+	});
+
+	const isCatalogCacheFresh = (
+		disk: DiscoveredCatalogSnapshot | undefined,
+	): disk is DiscoveredCatalogSnapshot =>
+		Boolean(
+			disk &&
+				typeof disk.updatedAt === "number" &&
+				Date.now() - disk.updatedAt <= MODEL_CACHE_STALE_MS &&
+				disk.models.length > 0,
+		);
+
+	const applyCachedSnapshot = (disk: DiscoveredCatalogSnapshot | undefined): ChatModelConfig[] => {
+		if (disk?.tier) {
+			coordinator.setLatestTier(disk.tier);
+		}
+		if (disk?.models && disk.models.length > 0) {
+			currentModels = disk.models;
+		}
+		return currentModels;
+	};
 
 	const cachedCatalog = readCachedCatalog();
 	if (cachedCatalog?.tier) {
@@ -133,14 +163,36 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		streamSimple: (model, context, options) => coordinator.streamSimple(model, context, options),
 		async refreshModels(refreshCtx) {
 			if (!refreshCtx.allowNetwork) {
+				return applyCachedSnapshot(readCachedCatalog());
+			}
+			if (!refreshCtx.force) {
 				const disk = readCachedCatalog();
-				if (disk?.tier) {
-					coordinator.setLatestTier(disk.tier);
+				if (isCatalogCacheFresh(disk)) {
+					return applyCachedSnapshot(disk);
 				}
-				if (disk?.models && disk.models.length > 0) {
-					currentModels = disk.models;
+				const releaseLock = tryAcquireCatalogProbeLock(resolveModelCachePath());
+				if (!releaseLock) {
+					return applyCachedSnapshot(readCachedCatalog());
 				}
-				return currentModels;
+				try {
+					const rechecked = readCachedCatalog();
+					if (isCatalogCacheFresh(rechecked)) {
+						return applyCachedSnapshot(rechecked);
+					}
+					const snapshot = await probeLiveAntigravityCatalog(
+						processManager,
+						coordinator.config,
+						process.cwd(),
+						{ signal: refreshCtx.signal, force: false },
+					);
+					if (snapshot.tier) {
+						coordinator.setLatestTier(snapshot.tier);
+					}
+					currentModels = snapshot.models;
+					return snapshot.models;
+				} finally {
+					releaseLock();
+				}
 			}
 			const snapshot = await probeLiveAntigravityCatalog(
 				processManager,
@@ -343,23 +395,30 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		coordinator.setActiveContext(ctx);
 		toolActivation.syncForContext(ctx, currentConfig);
 		background.sync(ctx);
-		idleReleaser.start();
+		idleReleaser.ensureRunning();
 
 		if (invalidatePrevious) {
 			await invalidatePrevious;
 		}
 
 		// Only refresh a stale catalog in interactive UI sessions; headless runs should not spawn agy acp on startup unless an Antigravity turn actually runs.
+		// When a disk cache already exists, non-Antigravity sessions wait until an Antigravity model is selected, and a cross-process lock avoids stampeding on mass restarts.
 		if (ctx.hasUI) {
 			const diskCache = readCachedCatalog();
-			const isCacheStale =
+			const shouldBackgroundProbe =
 				!diskCache ||
-				typeof diskCache.updatedAt !== "number" ||
-				Date.now() - diskCache.updatedAt > MODEL_CACHE_STALE_MS;
-			if (isCacheStale) {
-				backgroundRefreshController?.abort();
-				backgroundRefreshController = new AbortController();
-				refreshAndReRegisterModels(ctx, backgroundRefreshController.signal).catch(() => {});
+				(!isCatalogCacheFresh(diskCache) && ctx.model?.provider === ANTIGRAVITY_PROVIDER_ID);
+			if (shouldBackgroundProbe) {
+				const releaseLock = tryAcquireCatalogProbeLock(resolveModelCachePath());
+				if (releaseLock) {
+					backgroundRefreshController?.abort();
+					backgroundRefreshController = new AbortController();
+					refreshAndReRegisterModels(ctx, backgroundRefreshController.signal)
+						.catch(() => {})
+						.finally(() => {
+							releaseLock();
+						});
+				}
 			}
 		}
 	});
@@ -369,6 +428,18 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		toolActivation.syncForContext(ctx, coordinator.config);
 		background.sync(ctx);
 		updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
+		if (ctx.hasUI && ctx.model?.provider === ANTIGRAVITY_PROVIDER_ID && !isCatalogCacheFresh(readCachedCatalog())) {
+			const releaseLock = tryAcquireCatalogProbeLock(resolveModelCachePath());
+			if (releaseLock) {
+				backgroundRefreshController?.abort();
+				backgroundRefreshController = new AbortController();
+				refreshAndReRegisterModels(ctx, backgroundRefreshController.signal)
+					.catch(() => {})
+					.finally(() => {
+						releaseLock();
+					});
+			}
+		}
 	});
 
 	pi.on("before_agent_start", (_event, ctx) => {

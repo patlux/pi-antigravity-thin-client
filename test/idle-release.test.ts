@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
+import { resolveCatalogProbeLockPath, tryAcquireCatalogProbeLock } from "../src/catalog/probe-lock.ts";
 import { DEFAULT_BRIDGE_CONFIG, loadBridgeConfig } from "../src/config.ts";
 import { agyHasPendingWork, IdleAgyReleaser } from "../src/session/idle-release.ts";
 
@@ -104,6 +105,50 @@ describe("idle release of agy processes", () => {
 				env: { PI_CODING_AGENT_DIR: root, PI_AGY_IDLE_RELEASE_MINUTES: "-1" },
 			});
 			assert.equal(invalid.idleReleaseMinutes, 0, "invalid values keep the file's value");
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("only arms the sweep timer while live processes exist", () => {
+		let live = false;
+		const releaser = new IdleAgyReleaser(
+			{ releaseIdleAgyProcesses: async () => 0 },
+			() => 10,
+			() => live,
+		);
+		try {
+			releaser.start();
+			assert.equal(releaser.isActive, false, "empty pool starts no interval");
+			releaser.ensureRunning();
+			assert.equal(releaser.isActive, false, "ensureRunning stays idle while pool is empty");
+			live = true;
+			releaser.ensureRunning();
+			assert.equal(releaser.isActive, true, "arms timer once a process is live");
+		} finally {
+			releaser.stop();
+		}
+	});
+
+	it("serializes background catalog probes across processes and reclaims stale locks", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-probe-lock-"));
+		try {
+			const cachePath = path.join(root, "cache", "antigravity-models.json");
+			const release1 = tryAcquireCatalogProbeLock(cachePath);
+			assert.ok(release1, "first caller acquires lock");
+			assert.equal(tryAcquireCatalogProbeLock(cachePath), undefined, "second caller skips while lock is held");
+			release1();
+
+			const release2 = tryAcquireCatalogProbeLock(cachePath);
+			assert.ok(release2, "re-acquires cleanly after release");
+			release2();
+
+			// Simulate a dead-PID leftover lock file
+			const lockPath = resolveCatalogProbeLockPath(cachePath);
+			fs.writeFileSync(lockPath, JSON.stringify({ pid: 999_999_999, startedAt: Date.now() }), "utf8");
+			const release3 = tryAcquireCatalogProbeLock(cachePath);
+			assert.ok(release3, "reclaims lock left behind by a dead process");
+			release3();
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}

@@ -47,24 +47,46 @@ export interface IdleReleaseTarget {
 	releaseIdleAgyProcesses(options: { idleMs: number }): Promise<number>;
 }
 
-/** Runs the idle check every `IDLE_RELEASE_SWEEP_MS` while `idleMinutes()` is above 0. */
+/** Runs the idle check every `IDLE_RELEASE_SWEEP_MS` while `idleMinutes()` is above 0 and live processes exist. */
 export class IdleAgyReleaser {
 	private timer: NodeJS.Timeout | undefined;
 	private running = false;
 	private readonly target: IdleReleaseTarget;
 	private readonly idleMinutes: () => number;
+	private readonly hasProcesses?: () => boolean;
 
-	constructor(target: IdleReleaseTarget, idleMinutes: () => number) {
+	constructor(
+		target: IdleReleaseTarget,
+		idleMinutes: () => number,
+		hasProcesses?: () => boolean,
+	) {
 		this.target = target;
 		this.idleMinutes = idleMinutes;
+		this.hasProcesses = hasProcesses;
+	}
+
+	get isActive(): boolean {
+		return this.timer !== undefined;
 	}
 
 	start(): void {
 		if (this.timer) return;
+		if (this.hasProcesses && !this.hasProcesses()) return;
 		this.timer = setInterval(() => {
-			this.sweep().catch(() => {});
+			this.sweep()
+				.then(() => {
+					if (this.hasProcesses && !this.hasProcesses()) {
+						this.stop();
+					}
+				})
+				.catch(() => {});
 		}, IDLE_RELEASE_SWEEP_MS);
 		this.timer.unref?.();
+	}
+
+	ensureRunning(): void {
+		if (this.idleMinutes() <= 0) return;
+		this.start();
 	}
 
 	stop(): void {
