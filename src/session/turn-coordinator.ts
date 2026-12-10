@@ -912,7 +912,11 @@ export class TurnCoordinator {
 			return;
 		}
 
-		if (messagesSnapshot) {
+		// Fork: `turn_end` passes `event.context.llmMessages` before `pi.on("context")` hooks strip
+		// extension-internal custom messages (e.g. `remote-pi:*`), whereas `recordSyncedTranscript`
+		// already captured the exact post-filter transcript seen by `streamSimple`. Do not clobber a
+		// completed turn's synced count/digest with an unfiltered snapshot.
+		if (messagesSnapshot && (isFailedOrAbortedTurn || !ledger.syncedTranscriptDigest)) {
 			ledger.syncedMessageCount = messagesSnapshot.length;
 			ledger.syncedTranscriptDigest = computeTranscriptDigest(messagesSnapshot);
 		}
