@@ -106,7 +106,9 @@ The `invoke_subagent` tool card names the subagent's role, model with reasoning 
 
 ### Messages typed while Antigravity works
 
-Enter queues a steering message in Pi and sends it directly to the running Antigravity turn via ACP (`session/prompt` without `session/cancel`), so Antigravity picks it up right away without stopping running background tasks or subagents. Option+Enter / Alt+Enter queues a follow-up message for after the turn finishes, and Esc still cancels.
+Enter queues a steering message in Pi. Pi forwards it at a tool boundary or after a second without new text, thought chunks or tool calls (300 ms while waiting for background work). Continuous output can still delay steering. `Steering sent to ACP` means the client dispatched `session/prompt` without `session/cancel`; it does not confirm the model acted on it. Set `PI_AGY_STEER_MODE=legacy` to disable the new foreground quiet window. Option+Enter / Alt+Enter queues a follow-up for after the turn finishes, and Esc still cancels.
+
+If a parallel tool announced before steering has no final update, the client gives late results 1.2 seconds once the replacement prompt has ended and the tool is registered. `Tool outcome unknown` means you should check the actual effect before retrying. The client does not rerun the tool. Run `node scripts/e2e/resume.mjs --steering-only` to check steering with a mock ACP server.
 
 ![A message typed during a running command waits in Pi's queue](https://raw.githubusercontent.com/patlux/pi-antigravity-thin-client/main/assets/screenshots/steering-queued.png)
 

@@ -135,6 +135,7 @@ import {
 const QUOTA_EXCEEDED_ERROR = ANTIGRAVITY_QUOTA_EXCEEDED_PREFIX;
 const DEFAULT_PROMPT_INACTIVITY_TIMEOUT_MS = 15 * 60 * 1000;
 const DEFAULT_STEER_YIELD_QUIET_MS = 300;
+const FOREGROUND_STEER_QUIET_MS = 1_000;
 const STEER_YIELD_MIN_DELAY_MS = 20;
 
 class PromptInactivityTimeoutError extends Error {
@@ -342,7 +343,9 @@ interface ActiveTurnPump {
 	promptSeq: number;
 	/** Wall-clock timestamp of the most recent content chunk or tool call (for quiet-window steer yield). */
 	lastContentChunkAtMs: number;
-	/** Pending steer-yield state while Pi is blocked waiting on agy background work. */
+	/** Mirror announcements still queued when a new prompt superseded the old one. */
+	steeredMirrorIds?: Set<string>;
+	/** Pending steer-yield state while Pi is waiting for agy. */
 	pendingSteerYield: boolean;
 	steerYieldTimer?: ReturnType<typeof setTimeout>;
 	hasPendingSteerMessages?: () => boolean;
@@ -470,6 +473,7 @@ export class TurnCoordinator {
 	private readonly httpMcpBridge: LocalHttpMcpBridge;
 	private currentConfig: BridgeConfig;
 	private activeContext?: ExtensionContext;
+	private steerStatusTimer?: ReturnType<typeof setTimeout>;
 	private latestTier?: AcpTierInfo;
 	/** Local `session/update` trace, enabled with `PI_AGY_TRACE`. */
 	readonly updateTrace = new AcpUpdateTrace();
@@ -699,6 +703,15 @@ export class TurnCoordinator {
 		}
 	}
 
+	private steerQuietRemaining(ledger: ManagedSessionLedger, pump: ActiveTurnPump): number {
+		const elapsed = Date.now() - pump.lastContentChunkAtMs;
+		if (this.hasTurnBlockingBackgroundWork(ledger)) return this.steerYieldQuietMs - elapsed;
+		if (process.env.PI_AGY_STEER_MODE === "legacy" || ledger.announcedMirrorCallIds.size > 0) {
+			return DEFAULT_STEER_YIELD_QUIET_MS;
+		}
+		return FOREGROUND_STEER_QUIET_MS - elapsed;
+	}
+
 	private scheduleSteerYieldCheck(
 		ledger: ManagedSessionLedger,
 		pump: ActiveTurnPump,
@@ -738,11 +751,7 @@ export class TurnCoordinator {
 				this.scheduleSteerYieldCheck(ledger, pump, Math.max(STEER_YIELD_MIN_DELAY_MS, this.steerYieldQuietMs));
 				return;
 			}
-			if (!this.hasTurnBlockingBackgroundWork(ledger)) {
-				this.scheduleSteerYieldCheck(ledger, pump, Math.max(250, this.steerYieldQuietMs));
-				return;
-			}
-			const remainingQuiet = this.steerYieldQuietMs - (Date.now() - pump.lastContentChunkAtMs);
+			const remainingQuiet = this.steerQuietRemaining(ledger, pump);
 			if (remainingQuiet > 0) {
 				this.scheduleSteerYieldCheck(ledger, pump, remainingQuiet);
 				return;
@@ -760,8 +769,7 @@ export class TurnCoordinator {
 
 	/**
 	 * Called when Pi queues a steering message during an active Antigravity turn.
-	 * While agy >= 1.5.20 holds `session/prompt` open waiting for background tasks or
-	 * subagents, cleanly yields the current Pi stream step once output is quiet so Pi
+	 * While agy holds `session/prompt` open, yield the Pi step once output is quiet so Pi
 	 * delivers the steering message right away via native ACP steering without cancelling.
 	 */
 	notifySteerInputQueued(
@@ -1155,6 +1163,11 @@ export class TurnCoordinator {
 	}
 
 	async dispose(): Promise<void> {
+		if (this.steerStatusTimer) {
+			clearTimeout(this.steerStatusTimer);
+			this.activeContext?.ui?.setStatus?.("agy-steer", undefined);
+			this.steerStatusTimer = undefined;
+		}
 		this.pendingSteerInputs.clear();
 		for (const ledger of Array.from(this.ledgers.values())) {
 			await this.teardownLedger(ledger);
@@ -1332,7 +1345,7 @@ export class TurnCoordinator {
 			update.sessionUpdate === "agent_message_chunk"
 		) {
 			// 在推入队列的同时立即结算仍未显式上报 completed 的挂起镜像工具，消除队列尚未被下一轮消费时的死锁窗口
-			this.mirrorBroker.completePendingCallsImplicitly(sessionId);
+			this.mirrorBroker.completePendingCallsImplicitly(sessionId, ledger.activePump?.steeredMirrorIds);
 			ledger.activePump?.queue.push({ kind: "acp_update", update });
 			return;
 		}
@@ -1548,6 +1561,8 @@ export class TurnCoordinator {
 							writer.fail("aborted", "Request aborted by user");
 							return;
 						}
+						pump.steeredMirrorIds ??= new Set<string>();
+						for (const id of existing.announcedMirrorCallIds) pump.steeredMirrorIds.add(id);
 						pump.accountedOutputTokens = 0;
 						pump.intermediateStepCount = 0;
 						pump.lastAccountedWindowUsed = undefined;
@@ -1573,6 +1588,16 @@ export class TurnCoordinator {
 							options,
 						);
 						if (!started) return;
+						const ui = this.activeContext?.ui;
+						if (this.activeContext?.hasUI && ui?.setStatus) {
+							clearTimeout(this.steerStatusTimer);
+							ui.setStatus("agy-steer", "Steering sent to ACP");
+							this.steerStatusTimer = setTimeout(() => {
+								this.steerStatusTimer = undefined;
+								ui.setStatus("agy-steer", undefined);
+							}, 2_500);
+							this.steerStatusTimer.unref();
+						}
 						writer.ensureStarted();
 						await this.consumePumpForSingleStep(existing, pump, writer, model, options);
 						if (!existing.activePump && existing.parkedCalls.size === 0) {
@@ -3398,7 +3423,10 @@ export class TurnCoordinator {
 				}
 				pump.finished = true;
 				if (ledger.activePump === pump) {
-					this.mirrorBroker.completePendingCallsImplicitly(ledger.agySessionId);
+					this.mirrorBroker.completePendingCallsImplicitly(ledger.agySessionId, pump.steeredMirrorIds);
+					for (const id of pump.steeredMirrorIds ?? []) {
+						this.mirrorBroker.guardLateSteeredCall(ledger.agySessionId, id);
+					}
 				}
 				pump.queue.push({ kind: "prompt_done", response, promptSeq });
 			})
@@ -3779,9 +3807,18 @@ export class TurnCoordinator {
 					writer.fail("aborted", "Request aborted by user");
 					return;
 				}
-				if (pump.finished || pump.queue.peek() !== undefined) {
-					continue;
-				}
+				const deferYield = (): boolean => {
+					if (pump.finished || ledger.activePump !== pump) return true;
+					if (
+						pump.queue.peek() === undefined &&
+						this.activeDialogDepth === 0 &&
+						this.steerQuietRemaining(ledger, pump) <= 0
+					) return false;
+					pump.pendingSteerYield = true;
+					this.scheduleSteerYieldCheck(ledger, pump, STEER_YIELD_MIN_DELAY_MS);
+					return true;
+				};
+				if (deferYield()) continue;
 				const stillPending = (): boolean => {
 					try {
 						return pump.hasPendingSteerMessages ? pump.hasPendingSteerMessages() : false;
@@ -3804,7 +3841,7 @@ export class TurnCoordinator {
 					writer.fail("aborted", "Request aborted by user");
 					return;
 				}
-				if (pump.finished || pump.queue.peek() !== undefined || !stillPending()) {
+				if (deferYield() || !stillPending()) {
 					continue;
 				}
 				const { quotaError } = writer.finishTurn("end_turn", stepUsage);
@@ -3822,7 +3859,7 @@ export class TurnCoordinator {
 				}
 
 				if (update.sessionUpdate === "agent_thought_chunk") {
-					this.mirrorBroker.completePendingCallsImplicitly(ledger.agySessionId);
+					this.mirrorBroker.completePendingCallsImplicitly(ledger.agySessionId, pump.steeredMirrorIds);
 					if (update.content.type === "text") {
 						writer.appendThinkingDelta(update.content.text);
 					}
@@ -3830,7 +3867,7 @@ export class TurnCoordinator {
 				}
 
 				if (update.sessionUpdate === "agent_message_chunk") {
-					this.mirrorBroker.completePendingCallsImplicitly(ledger.agySessionId);
+					this.mirrorBroker.completePendingCallsImplicitly(ledger.agySessionId, pump.steeredMirrorIds);
 					if (update.content.type === "text") {
 						if (needsSteerParagraphBreak && update.content.text.trim().length > 0) {
 							needsSteerParagraphBreak = false;
@@ -3854,7 +3891,15 @@ export class TurnCoordinator {
 						ledger.agySessionId,
 						update,
 					);
-					ledger.announcedMirrorCallIds.delete(update.toolCallId);
+					const consumeAnnouncement = (id: string): void => {
+						ledger.announcedMirrorCallIds.delete(id);
+						// A completed prompt only settles mirrors registered at that instant.
+						// A queued sibling may not have reached the broker yet.
+						if (pump.steeredMirrorIds?.has(id) && pump.finished) {
+							this.mirrorBroker.guardLateSteeredCall(ledger.agySessionId, id);
+						}
+					};
+					consumeAnnouncement(update.toolCallId);
 					await writer.appendToolCallStreaming(
 						{
 							id: update.toolCallId,
@@ -3880,7 +3925,7 @@ export class TurnCoordinator {
 								ledger.agySessionId,
 								extra.update,
 							);
-							ledger.announcedMirrorCallIds.delete(extra.update.toolCallId);
+							consumeAnnouncement(extra.update.toolCallId);
 							writer.appendToolCall({
 								id: extra.update.toolCallId,
 								name: extraClassified.mirrorToolName,
@@ -3984,7 +4029,7 @@ export class TurnCoordinator {
 					continue;
 				}
 
-				this.mirrorBroker.completePendingCallsImplicitly(ledger.agySessionId);
+				this.mirrorBroker.completePendingCallsImplicitly(ledger.agySessionId, pump.steeredMirrorIds);
 
 				if (ledger.windowSize) {
 					recordObservedContextWindow(model.id, ledger.windowSize);

@@ -1333,9 +1333,11 @@ export class AgyTurnMirrorBroker {
 	 * 隐式完结兜底：当 AGY 未发送 `completed` 即进入下一段思考/正文或结束 Turn 时，
 	 * 自动结算该会话下所有挂起的镜像工具以防死锁。
 	 */
-	completePendingCallsImplicitly(agySessionId: string): void {
+	completePendingCallsImplicitly(agySessionId: string, waitForResult?: ReadonlySet<string>): void {
 		for (const state of Array.from(this.calls.values())) {
 			if (state.agySessionId !== agySessionId || state.completed) continue;
+			// Text on a superseding prompt is not evidence that its predecessor's tools finished.
+			if (waitForResult?.has(state.toolCallId)) continue;
 			if (!state.questionsFinalized && (!state.questions || state.questions.length === 0)) {
 				const pendingQuestions = this.takePendingQuestions(
 					agySessionId,
@@ -1356,6 +1358,23 @@ export class AgyTurnMirrorBroker {
 			}
 		}
 		this.clearPendingQuestionsForSession(agySessionId);
+	}
+
+	/** A mirror registered after the steered prompt ended may still get its real result. */
+	guardLateSteeredCall(agySessionId: string, toolCallId: string): void {
+		const state = this.calls.get(toolCallId);
+		if (!state || state.agySessionId !== agySessionId || state.completed) return;
+		setTimeout(() => {
+			if (this.calls.get(toolCallId) !== state || state.completed) return;
+			const reason = "Tool outcome unknown: ACP ended after steering without a final tool update. Verify before retrying.";
+			state.completed = true;
+			state.failed = true;
+			state.status = "failed";
+			state.contentBlocks = [{ type: "text", text: reason }];
+			const resolve = state.resolveCompletion;
+			state.resolveCompletion = undefined;
+			resolve?.(this.buildToolResult(state));
+		}, 1_200).unref();
 	}
 
 	/** 会话异常终止或取消时清理残留状态 */

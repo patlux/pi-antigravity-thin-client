@@ -172,6 +172,38 @@ rl.on("line", (line) => {
 				}, 50);
 				return;
 			}
+			if (text.startsWith("steer probe ")) {
+				const mode = text.slice("steer probe ".length);
+				appendSteps(p.sessionId, [14, 21]);
+				runningPrompts.set(p.sessionId, msg.id);
+				const chunk = (text) => update(p.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+				const later = (ms, fn) => setTimeout(() => {
+					if (runningPrompts.get(p.sessionId) === msg.id) fn();
+				}, ms);
+				if (mode !== "silent") chunk("PROBE_STARTED ");
+				if (mode === "text") {
+					for (let i = 1; i < 15; i++) later(i * 200, () => chunk("word "));
+				}
+				if (mode === "missing" || mode === "late" || mode === "series") {
+					for (let i = 0; i < 3; i++) {
+						const toolCallId = `probe-${i}`;
+						later(i * (mode === "series" ? 1900 : 100), () => {
+							log({ method: `probe/start${i}` });
+							update(p.sessionId, { sessionUpdate: "tool_call", toolCallId, title: `echo probe${i}`, kind: "execute", status: "in_progress", rawInput: { CommandLine: `echo probe${i}` } });
+						});
+						if (i === 0 || mode === "late") setTimeout(() => {
+							log({ method: `probe/done${i}` });
+							update(p.sessionId, { sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput: `PROBE_DONE_${i}` });
+						}, 1500 + i * 350);
+					}
+				}
+				later(3300, () => {
+					runningPrompts.delete(p.sessionId);
+					chunk("PROBE_FINAL");
+					reply({ stopReason: "end_turn" });
+				});
+				return;
+			}
 			if (text.startsWith("run a slow tool")) {
 				appendSteps(p.sessionId, [14, 21]);
 				const h = readHistory(p.sessionId);
