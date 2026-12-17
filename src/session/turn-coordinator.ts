@@ -103,6 +103,7 @@ import {
 	waitForSqliteToolStepsSettled,
 } from "./checkpoint-sync.ts";
 import { checkAgyConversationSinceAnchor, countUserInputStepsSince } from "./agy-resume.ts";
+import { assistantId, treeForkPoint, verifyFork, withAssistantAnchor } from "./tree-fork.ts";
 import { isAgyOwnedMirrorStep } from "./aborted-agy-turn.ts";
 import {
 	ANTIGRAVITY_QUOTA_EXCEEDED_PREFIX,
@@ -419,6 +420,8 @@ interface ManagedSessionLedger {
 	anchoredTranscriptDigest?: string;
 	/** Fork: SQLite step watermark captured before the first `session/prompt` of the current turn. */
 	lastPromptStartStepIdx?: number;
+	forkMessageId?: string;
+	needsTreeCheck?: boolean;
 	/** Fork: highest SQLite step index observed when the most recent Pi-owned turn finished. */
 	lastTurnEndStepIdx?: number;
 }
@@ -844,6 +847,13 @@ export class TurnCoordinator {
 		}
 	}
 
+	// Different leaves can have identical transcripts. Rebind by node, not just by digest,
+	// on the next send. Browsing alone must not close or fork any conversation.
+	markTreeNavigation(piSessionId: string): void {
+		const ledger = this.ledgers.get(piSessionId);
+		if (ledger) ledger.needsTreeCheck = true;
+	}
+
 	/** 当发生 `/compact`、`/new` 或切换会话时清理旧后端会话绑定 */
 	async invalidatePiSession(piSessionId?: string): Promise<void> {
 		const key = piSessionId || this.resolveCurrentPiSessionKey();
@@ -919,6 +929,10 @@ export class TurnCoordinator {
 		const anchor: AgySessionAnchor = {
 			version: 1,
 			agySessionId: ledger.agySessionId,
+			...(!isFailedOrAbortedTurn && dbCheckpoint ? {
+				forkMessageId: ledger.forkMessageId,
+				assistantEntryId: assistantId(this.activeContext?.sessionManager?.getBranch?.() ?? []),
+			} : {}),
 			toolMode: ledger.toolMode,
 			transcriptDigest: ledger.syncedTranscriptDigest,
 			messageCount: ledger.syncedMessageCount,
@@ -1188,6 +1202,10 @@ export class TurnCoordinator {
 		return DEFAULT_SESSION_KEY;
 	}
 
+	onNativeCommands?: (commands: { name: string; description?: string }[]) => void;
+	// session/new and session/resume may announce commands before returning the session ID.
+	private readonly pendingCommands = new Map<string, { name: string; description?: string }[]>();
+
 	private handleSessionUpdate(notification: AcpSessionUpdateNotification): void {
 		const { sessionId, update } = notification;
 		this.updateTrace.record(notification, Boolean(this.ledgersByAgyId.get(sessionId)?.activePump));
@@ -1199,6 +1217,15 @@ export class TurnCoordinator {
 		}
 
 		const ledger = this.ledgersByAgyId.get(sessionId);
+		if (update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
+			if (ledger?.piSessionKey === this.resolveCurrentPiSessionKey()) {
+				this.onNativeCommands?.(update.availableCommands);
+			} else if (!ledger) {
+				this.pendingCommands.set(sessionId, update.availableCommands);
+				if (this.pendingCommands.size > 16) this.pendingCommands.delete(this.pendingCommands.keys().next().value!);
+			}
+			return;
+		}
 		if (!ledger) return;
 		ledger.lastActivityAtMs = Date.now();
 
@@ -1638,6 +1665,7 @@ export class TurnCoordinator {
 		const idleCandidate = this.ledgers.get(piSessionKey);
 		if (
 			idleCandidate &&
+			!idleCandidate.needsTreeCheck &&
 			idleCandidate.conn.isAlive &&
 			idleCandidate.toolMode === this.currentConfig.toolMode &&
 			idleCandidate.mountDigest === mountInfo.mountDigest
@@ -2888,7 +2916,9 @@ export class TurnCoordinator {
 				.filter((m): m is UserMessage => m.role === "user");
 
 			const priorProjection = inspectTrafficOptProjectionState(priorHistory);
-			const branchEntries = this.activeContext?.sessionManager?.getBranch?.() ?? [];
+			const branch = this.activeContext?.sessionManager?.getBranch?.() ?? [];
+			const entries = priorHistory.length ? this.activeContext?.sessionManager?.getEntries?.() ?? [] : [];
+			const branchEntries = withAssistantAnchor(branch, entries);
 			let anchorMatch =
 				!params.skipAnchorRestore && priorHistory.length > 0 && pendingUserMessages.length > 0
 					? findBranchAnchorForHistory({
@@ -2942,10 +2972,25 @@ export class TurnCoordinator {
 					if (since === "lost") {
 						anchorMatch = { kind: "none" };
 					} else if (since === "prompted") {
-						if (!this.currentConfig.enableSqliteFork) {
+						const messageId = treeForkPoint(anchor, branch, entries);
+						if (messageId && conn.capabilities.sessionCapabilities.fork && !params.signal?.aborted) {
+							const child = await conn.request<AcpSessionNewResult>("session/fork", {
+								sessionId: anchor.agySessionId, cwd: params.cwd, mcpServers, additionalDirectories: addDirs,
+								_meta: { jetbrains: { air: { fork: { version: 1, messageId } } } },
+							}, { timeoutMs: 25_000, signal: params.signal });
+							if (!(await verifyFork(this.currentConfig, anchor, child.sessionId))) {
+								if (child.sessionId && child.sessionId !== anchor.agySessionId) await conn.closeSessionSafe(child.sessionId);
+								throw new ThinClientPolicyError("Could not verify the Antigravity fork point. No prompt was sent. Return to the latest message in /tree.");
+							}
+							sessionInfo = child;
+							initialPromptBlocks = convertUserMessagesToPromptBlocks(pendingUserMessages);
+							priorHistoryRestored = true;
+							anchorMatch = { kind: "none" };
+						} else if (!this.currentConfig.enableSqliteFork) {
 							throw new ThinClientPolicyError(RESUME_DIVERGED_REFUSED);
+						} else {
+							anchorMatch = { kind: "forkable", anchor };
 						}
-						anchorMatch = { kind: "forkable", anchor };
 					}
 				} else if (!anchor.importedRaw || (await readCurrentMaxSqliteStepIdx(this.currentConfig, anchor.agySessionId)) < 0) {
 					// 无检查点的旧桥接锚点无法校验轨迹位置。原生导入仍读取非空源会话。
@@ -3249,6 +3294,9 @@ export class TurnCoordinator {
 			this.ledgers.set(params.piSessionKey, ledger);
 			this.ledgersByAgyId.set(sessionInfo.sessionId, ledger);
 			boundToLedger = true;
+			const commands = this.pendingCommands.get(sessionInfo.sessionId);
+			this.pendingCommands.delete(sessionInfo.sessionId);
+			if (commands && ledger.piSessionKey === this.resolveCurrentPiSessionKey()) this.onNativeCommands?.(commands);
 			updateAntigravityStatusBar(
 				this.activeContext,
 				this.currentConfig,
@@ -3379,6 +3427,7 @@ export class TurnCoordinator {
 		const now = Date.now();
 		ledger.lastActivityAtMs = now;
 		ledger.anchoredTranscriptDigest = undefined;
+		ledger.forkMessageId = undefined;
 		const promptSeq = ++pump.promptSeq;
 		pump.finished = false;
 		pump.turnStartStepIdx = snapshotTurnStepWatermark(this.currentConfig, ledger.agySessionId);
@@ -3830,6 +3879,7 @@ export class TurnCoordinator {
 				}
 
 				if (update.sessionUpdate === "agent_message_chunk") {
+					if (update.messageId) ledger.forkMessageId = update.messageId;
 					this.mirrorBroker.completePendingCallsImplicitly(ledger.agySessionId);
 					if (update.content.type === "text") {
 						if (needsSteerParagraphBreak && update.content.text.trim().length > 0) {

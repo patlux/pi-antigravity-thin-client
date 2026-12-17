@@ -624,7 +624,7 @@ export class AcpClientConnection {
 		}
 
 		const id = this.nextRpcId++;
-		const tracksSessionOpen = method === "session/new" || method === "session/resume";
+		const tracksSessionOpen = method === "session/new" || method === "session/resume" || method === "session/fork";
 
 		return new Promise<TResult>((resolve, reject) => {
 			const entry: PendingRpc = {

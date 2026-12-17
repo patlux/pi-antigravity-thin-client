@@ -30,9 +30,10 @@ export const THIN_CLIENT_FIXED_MODE =
 	"There is no /agy mode or /agy bridge in this thin client: Antigravity always works with its own tools, and Pi's MCP servers, skills and AGENTS.md are never passed to it.";
 
 export const ANTIGRAVITY_COMMAND_DESCRIPTION =
-	"Antigravity: status, agy execution mode, model refresh, sessions, login";
+	"Antigravity: commands, goal, compact, status, agent-mode, refresh, sessions, login";
 
 const SUBCOMMANDS: AutocompleteItem[] = [
+	{ value: "commands", label: "commands", description: "List native Antigravity commands and skills" },
 	{ value: "status", label: "status", description: "Antigravity CLI, subscription tier, execution mode and session" },
 	{ value: "agent-mode", label: "agent-mode", description: "Switch agy's own execution mode (default | accept-edits | plan | auto)" },
 	{ value: "refresh", label: "refresh", description: "Reload the models and thinking levels of this account" },
@@ -41,13 +42,15 @@ const SUBCOMMANDS: AutocompleteItem[] = [
 	{ value: "logout", label: "logout", description: "Sign out of the agy account" },
 ];
 
-export function buildAntigravityCommandCompletions(prefix: string): AutocompleteItem[] | null {
+export function buildAntigravityCommandCompletions(prefix: string, native: AutocompleteItem[] = []): AutocompleteItem[] | null {
 	const trimmed = prefix.trimStart();
 	const parts = trimmed.split(/\s+/);
 
 	if (parts.length <= 1) {
 		const q = (parts[0] ?? "").toLowerCase();
-		const matches = SUBCOMMANDS.filter((c) => c.value.startsWith(q));
+		const matches = [...SUBCOMMANDS, ...native].filter((c) => c.value.toLowerCase().startsWith(q));
+		// An exact native match needs no completion: Enter should submit /agy compact.
+		if (matches.length === 1 && matches[0].value === trimmed && native.includes(matches[0])) return null;
 		return matches.length > 0 ? matches : null;
 	}
 

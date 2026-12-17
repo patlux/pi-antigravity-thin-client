@@ -73,6 +73,7 @@ export interface AcpInitializeResult {
 		};
 		sessionCapabilities?: {
 			resume?: Record<string, unknown>;
+			fork?: Record<string, unknown>;
 			close?: Record<string, unknown>;
 			load?: Record<string, unknown>;
 			list?: Record<string, unknown>;
@@ -351,6 +352,7 @@ export type AcpToolCallContentItem =
 export type AcpSessionUpdatePayload =
 	| {
 			sessionUpdate: "agent_thought_chunk" | "agent_message_chunk" | "user_message_chunk";
+			messageId?: string;
 			content:
 				| { type: "text"; text: string }
 				| { type: "image"; data: string; mimeType: string };

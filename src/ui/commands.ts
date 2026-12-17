@@ -68,6 +68,7 @@ export interface CommandDependencies {
 	coordinator: TurnCoordinator;
 	onRefreshProviderModels: (ctx: ExtensionContext) => Promise<number>;
 	onLogout?: () => void;
+	native?: import("./native-commands.ts").NativeCommands;
 }
 
 const VALID_EXECUTION_MODES: readonly AgyExecutionMode[] = [
@@ -160,6 +161,7 @@ export async function executeAntigravityCommand(
 			return;
 		}
 		default: {
+			if (deps.native) return deps.native.run(rawArgs, ctx, deps.pi);
 			ctx.ui.notify(
 				`Unknown subcommand "${sub}". Available: status, agent-mode, refresh, sessions, login, logout`,
 				"warning",

@@ -688,6 +688,37 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 });
 
 describe("extension lifecycle hooks (src/index.ts)", () => {
+	it("allows tree navigation but never asks Antigravity for a Pi branch summary", async () => {
+		const harness = createExtensionHarness();
+		antigravityBridgeExtension(harness.pi);
+		const [gate] = harness.handlers.get("session_before_tree") ?? [];
+		assert.ok(gate);
+		const opts = { cwd: os.tmpdir(), piSessionId: "pi-tree" };
+		const agy = createUiContext(opts);
+		const other = createUiContext({ ...opts, provider: "other" });
+		const event = { preparation: { userWantsSummary: true } };
+		assert.equal(await gate(event, other.ctx), undefined);
+		assert.equal(await gate({ preparation: { userWantsSummary: false } }, agy.ctx), undefined);
+		assert.deepEqual(await gate(event, agy.ctx), { cancel: true });
+		assert.match(agy.ui.notes[0].message, /without a branch summary/);
+	});
+
+	it("redirects manual Pi compaction only for Antigravity, without starting a model turn", async () => {
+		const harness = createExtensionHarness();
+		antigravityBridgeExtension(harness.pi);
+		const [gate] = harness.handlers.get("session_before_compact") ?? [];
+		assert.ok(gate);
+		const opts = { cwd: os.tmpdir(), piSessionId: "pi-compact" };
+		const agy = createUiContext(opts);
+		const other = createUiContext({ ...opts, provider: "other" });
+		assert.equal(await gate({ reason: "manual" }, other.ctx), undefined);
+		assert.equal(other.ui.notes.length, 0);
+		assert.deepEqual(await gate({ reason: "threshold" }, agy.ctx), { cancel: true });
+		assert.equal(agy.ui.notes.length, 0);
+		assert.deepEqual(await gate({ reason: "manual" }, agy.ctx), { cancel: true });
+		assert.match(agy.ui.notes[0].message, /\/agy compact/);
+	});
+
 	it("never spawns agy acp on headless session_start even when model cache is missing", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-headless-start-"));
 		const agentDir = path.join(root, "agent");
@@ -729,9 +760,10 @@ describe("extension lifecycle hooks (src/index.ts)", () => {
 				mode: "tui",
 			});
 			await harness.emit("session_start", {}, interactive.ctx);
-			for (let i = 0; i < 30 && !fs.existsSync(marker); i++) {
-				await sleep(25);
-			}
+			// The positive control starts a second Node process. Under parallel test load
+			// wait for its marker rather than treating scheduler latency as a missing probe.
+			const deadline = Date.now() + 5_000;
+			while (!fs.existsSync(marker) && Date.now() < deadline) await sleep(25);
 			assert.equal(fs.existsSync(marker), true, "interactive session_start probes stale catalog using mock agy");
 		} finally {
 			const dummy = createUiContext({ cwd: root, piSessionId: "shutdown" });

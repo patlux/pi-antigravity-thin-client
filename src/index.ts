@@ -46,7 +46,8 @@ import {
 	renderAutonomousEntry,
 	setAgyModelNames,
 } from "./ui/background-activity.ts";
-import { updateAntigravityStatusBar } from "./ui/status-bar.ts";
+import { updateAntigravityStatusBar, type RuntimeTelemetrySnapshot } from "./ui/status-bar.ts";
+import { NativeCommands, commandItems, compactReduction, compactMeterReport, compactReport } from "./ui/native-commands.ts";
 import {
 	ANTIGRAVITY_COMMAND_DESCRIPTION,
 	buildAntigravityCommandCompletions,
@@ -135,6 +136,14 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	let latestTier: AcpTierInfo | undefined;
 	const toolActivation = new ToolActivationController(pi);
 
+	let native: NativeCommands | undefined;
+	let compact: {
+		session: string;
+		model: string;
+		before: RuntimeTelemetrySnapshot;
+		meter: ReturnType<ExtensionContext["getContextUsage"]>;
+		phase: "request" | "waiting" | "followup";
+	} | undefined;
 	let runtime: AgyRuntime | undefined;
 	let runtimePromise: Promise<AgyRuntime> | undefined;
 
@@ -158,6 +167,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 				const processManager = new AcpProcessManager();
 				const mirrorBroker = new AgyTurnMirrorBroker();
 				const coordinator = new TurnCoordinator(pi, processManager, mirrorBroker, currentConfig);
+				coordinator.onNativeCommands = (commands) => native?.update(commandItems(commands));
 				if (latestTier) {
 					coordinator.setLatestTier(latestTier);
 				}
@@ -479,7 +489,11 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 
 	pi.registerCommand("agy", {
 		description: ANTIGRAVITY_COMMAND_DESCRIPTION,
-		getArgumentCompletions: (prefix) => buildAntigravityCommandCompletions(prefix),
+		getArgumentCompletions: async (prefix) => {
+			const active = latestContext?.model?.provider === ANTIGRAVITY_PROVIDER_ID;
+			const items = active && !/\s/.test(prefix.trimStart()) ? await native?.list() : undefined;
+			return buildAntigravityCommandCompletions(prefix, items);
+		},
 		handler: async (rawArgs, ctx) => {
 			const [rt, { executeAntigravityCommand }] = await Promise.all([
 				getRuntime(),
@@ -487,11 +501,15 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 			]);
 			await executeAntigravityCommand(rawArgs, ctx, {
 				pi,
+				native,
 				processManager: rt.processManager,
 				coordinator: rt.coordinator,
 				onRefreshProviderModels: refreshAndReRegisterModels,
 				onLogout: () => {
 					rt.background.stop();
+					native?.dispose();
+					native?.clearCache();
+					native = new NativeCommands(currentConfig, ctx.cwd);
 				},
 			});
 		},
@@ -516,6 +534,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	let activePiSessionId: string | undefined;
 
 	pi.on("session_start", async (_event, ctx) => {
+		compact = undefined;
 		let nextPiSessionId: string | undefined;
 		try {
 			nextPiSessionId = ctx.sessionManager?.getSessionId?.();
@@ -534,6 +553,8 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 
 		const configSource = { cwd: ctx.cwd, isProjectTrusted: ctx.isProjectTrusted() };
 		currentConfig = loadBridgeConfig(configSource);
+		native?.dispose();
+		native = new NativeCommands(currentConfig, ctx.cwd);
 		latestContext = ctx;
 		if (ctx.hasUI) {
 			for (const problem of findBridgeConfigFileProblems(configSource)) {
@@ -581,6 +602,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("model_select", (_event, ctx) => {
+		compact = undefined;
 		latestContext = ctx;
 		toolActivation.syncForContext(ctx, runtime?.coordinator.config ?? currentConfig);
 		if (runtime) {
@@ -615,7 +637,24 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("before_agent_start", (_event, ctx) => {
+	pi.on("session_before_compact", (event, ctx) => {
+		if (ctx.model?.provider !== ANTIGRAVITY_PROVIDER_ID) return;
+		if (event.reason === "manual") ctx.ui.notify("Antigravity manages context. Use /agy compact instead.", "info");
+		return { cancel: true };
+	});
+
+	pi.on("before_agent_start", (event, ctx) => {
+		if (ctx.model?.provider === ANTIGRAVITY_PROVIDER_ID && event.messageType === "user" && /^\/compact(?:\s|$)/.test(event.prompt)) {
+			const session = ctx.sessionManager.getSessionId();
+			compact = { session, model: ctx.model.id, before: runtime?.coordinator.getTelemetrySnapshot(session) ?? {},
+				meter: ctx.getContextUsage(), phase: "request" };
+			ctx.ui.notify("Requesting Antigravity context compaction …", "info");
+		} else if (compact?.phase === "waiting") {
+			if (event.messageType === "user" && !event.prompt.trimStart().startsWith("/") &&
+				ctx.model?.provider === ANTIGRAVITY_PROVIDER_ID && ctx.model.id === compact.model &&
+				ctx.sessionManager.getSessionId() === compact.session) compact.phase = "followup";
+			else compact = undefined;
+		}
 		latestContext = ctx;
 		toolActivation.syncForContext(ctx, runtime?.coordinator.config ?? currentConfig);
 		if (runtime) {
@@ -639,6 +678,18 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		return { action: "continue" };
 	});
 
+	// A native compact may return no text or billable generation. Pi reads
+	// totalTokens for its context meter; keep the actual billing fields intact.
+	pi.on("message_end", ({ message }, ctx) => {
+		if (compact?.phase !== "request" || message.role !== "assistant" || message.provider !== ANTIGRAVITY_PROVIDER_ID ||
+			message.stopReason !== "stop" || compact.session !== ctx.sessionManager.getSessionId()) return;
+		const after = runtime?.coordinator.getTelemetrySnapshot(compact.session);
+		if (!after?.agySessionId || after.agySessionId !== compact.before.agySessionId ||
+			!after.usedTokens || after.usedTokens <= 0 || !Number.isSafeInteger(after.usedTokens) ||
+			after.usedTokens === compact.before.usedTokens) return;
+		return { message: { ...message, usage: { ...message.usage, totalTokens: after.usedTokens } } };
+	});
+
 	pi.on("turn_end", async (event: TurnEndEvent, ctx) => {
 		if (ctx.model?.provider !== ANTIGRAVITY_PROVIDER_ID) return;
 		const [rt, { extractVisibleMessages }] = await Promise.all([
@@ -650,6 +701,26 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		if (stopReason === "toolUse") {
 			updateAntigravityStatusBar(ctx, rt.coordinator.config, rt.coordinator.getTelemetrySnapshot());
 			return;
+		}
+		if (compact && compact.phase !== "waiting") {
+			const check = compact;
+			compact = undefined;
+			const { before, session, phase } = check;
+			const after = rt.coordinator.getTelemetrySnapshot(session);
+			const same = session === ctx.sessionManager.getSessionId() && check.model === ctx.model.id &&
+				!!before.agySessionId && before.agySessionId === after.agySessionId;
+			if (event.outcome !== "completed" || stopReason !== "stop") {
+				if (phase === "request") ctx.ui.notify("Antigravity /compact did not finish normally.", "warning");
+			} else if (same && phase === "request" && !compactReduction(before, after)) {
+				compact = { ...check, phase: "waiting" };
+				ctx.ui.notify("Antigravity /compact returned. Will check context usage on your next message.", "info");
+			} else if (same) {
+				const estimate = phase === "followup" && before.usedTokens === after.usedTokens
+					? compactMeterReport(check.meter, ctx.getContextUsage()) : undefined;
+				ctx.ui.notify(estimate ?? compactReport(before, after), "info");
+			} else if (phase === "request") {
+				ctx.ui.notify("Antigravity /compact returned. No comparable session baseline.", "info");
+			}
 		}
 		if (
 			stopReason === "aborted" ||
@@ -672,6 +743,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_end", (_event, ctx) => {
+		if (compact?.phase !== "waiting") compact = undefined;
 		if (!runtime) return;
 		runtime.coordinator.cancelActiveTurnForPiSession(ctx.sessionManager.getSessionId());
 		updateAntigravityStatusBar(ctx, runtime.coordinator.config, runtime.coordinator.getTelemetrySnapshot());
@@ -684,9 +756,17 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		updateAntigravityStatusBar(ctx, runtime.coordinator.config, runtime.coordinator.getTelemetrySnapshot());
 	});
 
+	pi.on("session_before_tree", (event, ctx) => {
+		if (ctx.model?.provider !== ANTIGRAVITY_PROVIDER_ID || !event.preparation.userWantsSummary) return;
+		ctx.ui.notify("Antigravity manages its own history. Navigate without a branch summary.", "warning");
+		return { cancel: true };
+	});
+
 	pi.on("session_tree", (_event, ctx) => {
+		compact = undefined;
 		latestContext = ctx;
 		if (!runtime) return;
+		runtime.coordinator.markTreeNavigation(ctx.sessionManager.getSessionId());
 		runtime.coordinator.setActiveContext(ctx);
 		runtime.background.sync(ctx);
 		updateAntigravityStatusBar(ctx, runtime.coordinator.config, runtime.coordinator.getTelemetrySnapshot());
@@ -694,6 +774,9 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", async () => {
 		activePiSessionId = undefined;
+		native?.dispose();
+		native = undefined;
+		compact = undefined;
 		backgroundRefreshController?.abort();
 		backgroundRefreshController = undefined;
 		const rt = runtime ?? (runtimePromise ? await runtimePromise.catch(() => undefined) : undefined);

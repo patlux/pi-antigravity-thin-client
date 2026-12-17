@@ -24,6 +24,9 @@ export interface AgySessionAnchor {
 	version: 1;
 	/** 关联的 AGY ACP 会话 UUID */
 	agySessionId: string;
+	/** Exact ACP assistant position, never inferred from a database row or Pi message number. */
+	forkMessageId?: string;
+	assistantEntryId?: string;
 	/** 创建该锚点时的工具主控模式 */
 	toolMode: ToolMode;
 	/** 模型可见对话消息序列的 SHA-256 摘要 */

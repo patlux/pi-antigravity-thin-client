@@ -385,6 +385,95 @@ async function main() {
 	});
 	await quit(target);
 
+	// 11. Cold discovery, native commands, empty compact reply and restart.
+	fs.rmSync(path.join(env.agentDir, "cache", "antigravity-commands"), { recursive: true, force: true });
+	target = await startPi([]);
+	mark = calls().length;
+	tmux("send-keys", "-t", target, "-l", "/agy go");
+	await waitFor(target, /Mock goal mode/);
+	tmux("send-keys", "-t", target, "Tab");
+	await sleep(300);
+	await type(target, " test");
+	await waitFor(target, /heard: \/goal test/);
+	await type(target, "/agy compact");
+	await waitFor(target, /80,000 → 20,000 tokens/);
+	await waitFor(target, /(?:1\.9|2\.0)%\/1\.0M/);
+	show("11: native compact and Pi context meter", target);
+	await type(target, "/agy mock-skill ok");
+	await waitFor(target, /heard: \/mock-skill ok/);
+	await type(target, "prepare delayed compact");
+	await waitFor(target, /heard: prepare delayed compact/);
+	await type(target, "/agy compact");
+	await waitFor(target, /Will check context usage on your next message/);
+	await type(target, "check delayed compact");
+	await waitFor(target, /266,000 → 22,000 tokens \(91.7% less\). 26.6% → 2.2%/);
+	show("11: delayed ACP context usage", target);
+	await quit(target);
+	target = await startPi(["--continue"]);
+	await type(target, "after compact");
+	await waitFor(target, /heard: after compact/);
+	check("11 native commands, compact and restart use the same conversation", () => {
+		assert.equal(new Set(prompts(mark).map((p) => p.sessionId)).size, 1);
+	});
+	await quit(target);
+
+	// 12. Editing a user message in the same Pi tree forks only at send time.
+	const driver = ["-e", path.join(here, "tree-driver.mjs")];
+	target = await startPi(driver);
+	mark = calls().length;
+	for (const text of ["tree alpha", "tree beta", "tree gamma"]) {
+		await type(target, text);
+		await waitFor(target, new RegExp(`heard: ${text}`));
+	}
+	const origin = prompts(mark)[0].sessionId;
+	await type(target, "/goto-test-node tree beta");
+	await waitFor(target, /Navigated: tree beta/);
+	check("12 browsing alone never forks", () => assert.ok(!calls().slice(mark).some(c => c.method === "session/fork")));
+	await type(target, "tree alternate");
+	await waitFor(target, /turn=2 heard: tree alternate/);
+	const child = prompts(mark).at(-1).sessionId;
+	check("12 fork keeps only the first turn and sends no replay", () => {
+		assert.notEqual(child, origin);
+		const fork = calls().slice(mark).find(c => c.newSessionId === child);
+		assert.equal(fork.sessionId, origin);
+		assert.equal(fork.fork.messageId, "step-2"); // user, tool, assistant (not turn number)
+	});
+	await type(target, "/goto-test-node reply:tree gamma");
+	await waitFor(target, /Navigated: reply:tree gamma/);
+	await type(target, "original continued");
+	await waitFor(target, /turn=4 heard: original continued/);
+	check("12 assistant leaf reattaches to original", () => assert.equal(prompts(mark).at(-1).sessionId, origin));
+	await quit(target);
+	target = await startPi(["--continue", ...driver]);
+	await type(target, "/goto-test-node reply:tree alternate");
+	await waitFor(target, /Navigated: reply:tree alternate/);
+	await type(target, "alternate continued");
+	await waitFor(target, /turn=3 heard: alternate continued/);
+	check("12 child remains independently resumable after restart", () => assert.equal(prompts(mark).at(-1).sessionId, child));
+	// Editing the last user prompt now forks the child itself.
+	await type(target, "/goto-test-node alternate continued");
+	await waitFor(target, /Navigated: alternate continued/);
+	await type(target, "nested branch");
+	await waitFor(target, /turn=3 heard: nested branch/);
+	check("12 edit last user message on a child branch", () => {
+		const nested = prompts(mark).at(-1).sessionId;
+		assert.ok(nested !== origin && nested !== child);
+		assert.equal(calls().find(c => c.newSessionId === nested).sessionId, child);
+	});
+	fs.writeFileSync(path.join(env.work, "ignore-fork-point"), "");
+	mark = calls().length;
+	await type(target, "/goto-test-node reply:tree alpha");
+	await waitFor(target, /Navigated: reply:tree alpha/);
+	await type(target, "must never reach a full copy");
+	await waitFor(target, /Could not verify the Antigravity fork point/);
+	check("12 reject unverified full copy without sending private input", () => {
+		assert.equal(prompts(mark).length, 0);
+		const failed = calls().slice(mark).find(c => c.newSessionId);
+		assert.ok(failed?.newSessionId);
+		assert.ok(calls().slice(mark).some(c => c.method === "session/close" && c.sessionId === failed.newSessionId));
+	});
+	await quit(target);
+
 	check("only the expected prompts reached agy", () =>
 		assert.deepEqual(promptsSent(0), [
 			...typedPrompt("first question alpha"),
@@ -400,6 +489,14 @@ async function main() {
 			...typedPrompt("steer mid tool mu"),
 			...typedPrompt("run a background task nu"),
 			...typedPrompt("steer during bg xi"),
+			...typedPrompt("/goal test"),
+			...typedPrompt("/compact"),
+			...typedPrompt("/mock-skill ok"),
+			...typedPrompt("prepare delayed compact"),
+			...typedPrompt("/compact"),
+			...typedPrompt("check delayed compact"),
+			...typedPrompt("after compact"),
+			...["tree alpha", "tree beta", "tree gamma", "tree alternate", "original continued", "alternate continued", "nested branch"].flatMap(typedPrompt),
 		]));
 }
 

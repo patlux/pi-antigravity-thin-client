@@ -81,6 +81,36 @@ function appendSteps(id, types) {
 	return prompts;
 }
 
+function latestStepIndex(id) {
+	return getConversationDb(id).prepare("SELECT MAX(idx) AS idx FROM steps").get().idx;
+}
+
+function copyStepsThrough(sourceId, targetId, maxStepIndex) {
+	const source = getConversationDb(sourceId);
+	const target = getConversationDb(targetId);
+	const rows = source
+		.prepare("SELECT idx, step_type, status, has_subtrajectory, metadata, error_details, permissions, task_details, render_info, step_payload, step_format FROM steps WHERE idx <= ? ORDER BY idx")
+		.all(maxStepIndex);
+	const insert = target.prepare(
+		"INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, permissions, task_details, render_info, step_payload, step_format) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+	);
+	for (const row of rows) {
+		insert.run(
+			row.idx,
+			row.step_type,
+			row.status,
+			row.has_subtrajectory,
+			row.metadata,
+			row.error_details,
+			row.permissions,
+			row.task_details,
+			row.render_info,
+			row.step_payload,
+			row.step_format,
+		);
+	}
+}
+
 const CONFIG_OPTIONS = [
 	{ id: "model", name: "Model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] },
 	{ id: "thought_level", name: "Thinking", type: "select", currentValue: "high", options: ["low", "medium", "high"].map((value) => ({ value, name: value })) },
@@ -90,6 +120,7 @@ const sessionResult = (sessionId) => ({ sessionId, configOptions: CONFIG_OPTIONS
 const update = (sessionId, u) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } });
 /** Prompts agy is still working on, by conversation; `session/cancel` ends them. */
 const runningPrompts = new Map();
+const delayedCompact = new Set();
 
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("close", () => {
@@ -109,7 +140,7 @@ rl.on("line", (line) => {
 			log({ method: msg.method, clientInfo: p.clientInfo });
 			return reply({
 				protocolVersion: 1,
-				agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, load: {}, resume: {}, list: {} }, _meta: { antigravity: { tier: true } } },
+				agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, load: {}, resume: {}, list: {}, fork: {} }, _meta: { antigravity: { tier: true } } },
 				agentInfo: { name: "agy (resume e2e stand-in)", version: "1.5.13" },
 			});
 		case "session/new": {
@@ -117,6 +148,9 @@ rl.on("line", (line) => {
 			createConversation(id);
 			writeHistory(id, { cwd: p.cwd ?? "", items: [] });
 			log({ method: msg.method, sessionId: id });
+			update(id, { sessionUpdate: "available_commands_update", availableCommands: [
+				{ name: "goal", description: "Mock goal mode" }, { name: "compact", description: "Mock compression" },
+			] });
 			return reply(sessionResult(id));
 		}
 		case "session/resume":
@@ -127,9 +161,36 @@ rl.on("line", (line) => {
 			log({ method: msg.method, sessionId: p.sessionId });
 			if (!fs.existsSync(dbPath(p.sessionId))) return fail("no such conversation");
 			for (const item of readHistory(p.sessionId).items) {
-				update(p.sessionId, { sessionUpdate: item.role === "user" ? "user_message_chunk" : "agent_message_chunk", content: { type: "text", text: item.text } });
+				update(p.sessionId, {
+					sessionUpdate: item.role === "user" ? "user_message_chunk" : "agent_message_chunk",
+					content: { type: "text", text: item.text },
+					...(item.messageId ? { messageId: item.messageId } : {}),
+				});
 			}
 			return reply(sessionResult(p.sessionId));
+		}
+		case "session/fork": {
+			const fork = p._meta?.jetbrains?.air?.fork;
+			const messageId = typeof fork?.messageId === "string" ? fork.messageId : undefined;
+			const failFork = (message) => {
+				log({ method: msg.method, sessionId: p.sessionId, fork, error: message });
+				return fail(message);
+			};
+			if (!fs.existsSync(dbPath(p.sessionId))) return failFork("no such conversation");
+			if (!fork || fork.version !== 1 || !messageId) return failFork("missing or unsupported fork metadata");
+			const sourceHistory = readHistory(p.sessionId);
+			// Simulate an older server accepting session/fork but ignoring the optional target.
+			const itemIndex = fs.existsSync(path.join(sourceHistory.cwd, "ignore-fork-point"))
+				? sourceHistory.items.length - 1
+				: sourceHistory.items.findIndex((item) => item.role === "agent" && item.messageId === messageId);
+			const item = itemIndex >= 0 ? sourceHistory.items[itemIndex] : undefined;
+			if (!item || typeof item.stepIndex !== "number") return failFork(`fork point not found: ${messageId}`);
+			const newId = crypto.randomUUID();
+			createConversation(newId);
+			copyStepsThrough(p.sessionId, newId, item.stepIndex);
+			writeHistory(newId, { cwd: sourceHistory.cwd, items: sourceHistory.items.slice(0, itemIndex + 1) });
+			log({ method: msg.method, sessionId: p.sessionId, fork, newSessionId: newId, stepIndex: item.stepIndex });
+			return reply(sessionResult(newId));
 		}
 		case "session/list": {
 			log({ method: msg.method });
@@ -204,17 +265,43 @@ rl.on("line", (line) => {
 				update(p.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Background deploy started." } });
 				return;
 			}
+			if (text === "/goal test") {
+				update(p.sessionId, { sessionUpdate: "usage_update", used: 80000, size: 1000000 });
+				update(p.sessionId, { sessionUpdate: "available_commands_update", availableCommands: [
+					{ name: "compact" }, { name: "mock-skill", description: "New skill" },
+				] });
+			}
+			if (text === "prepare delayed compact") {
+				delayedCompact.add(p.sessionId);
+				update(p.sessionId, { sessionUpdate: "usage_update", used: 266000, size: 1000000 });
+			}
+			if (text === "check delayed compact" && delayedCompact.delete(p.sessionId)) {
+				update(p.sessionId, { sessionUpdate: "usage_update", used: 22000, size: 1000000 });
+			}
+			if (text === "/compact") {
+				appendSteps(p.sessionId, [14]);
+				if (delayedCompact.has(p.sessionId)) return reply({ stopReason: "end_turn" });
+				update(p.sessionId, { sessionUpdate: "usage_update", used: 20000, size: 1000000 });
+				return reply({ stopReason: "end_turn" });
+			}
 			const superseded = runningPrompts.get(p.sessionId);
 			if (superseded !== undefined) {
 				runningPrompts.delete(p.sessionId);
 				send({ jsonrpc: "2.0", id: superseded, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 } } });
 			}
-			const turn = appendSteps(p.sessionId, [14, 15]);
+			const hasTool = text === "tree alpha";
+			const turn = appendSteps(p.sessionId, hasTool ? [14, 21, 15] : [14, 15]);
+			if (hasTool) {
+				update(p.sessionId, { sessionUpdate: "tool_call", toolCallId: "tree-tool", title: "mock read", kind: "read", status: "pending" });
+				update(p.sessionId, { sessionUpdate: "tool_call_update", toolCallId: "tree-tool", status: "completed", rawOutput: "TREE TOOL OUTPUT" });
+			}
+			const stepIndex = latestStepIndex(p.sessionId);
+			const messageId = `step-${stepIndex}`;
 			const answer = `MOCK conv=${p.sessionId.slice(0, 8)} turn=${turn} ${superseded !== undefined ? "steered" : "heard"}: ${text}`;
 			const h = readHistory(p.sessionId);
-			h.items.push({ role: "user", text }, { role: "agent", text: answer });
+			h.items.push({ role: "user", text }, { role: "agent", text: answer, messageId, stepIndex });
 			writeHistory(p.sessionId, h);
-			update(p.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: answer } });
+			update(p.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: answer }, messageId });
 			return reply({ stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 } });
 		}
 		case "session/cancel": {
