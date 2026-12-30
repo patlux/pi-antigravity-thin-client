@@ -2,6 +2,26 @@
 
 Fork releases of pi-antigravity-thin-client. Versions follow SemVer; entries come from the Markdown changesets in `.changeset/`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the release workflow. The upstream changelog of pi-antigravity-bridge is in [docs/upstream/CHANGELOG.md](docs/upstream/CHANGELOG.md).
 
+## 0.7.0 - 2026-12-30
+
+Upstream base: pi-antigravity-bridge 0.1.16.
+
+### Added
+
+- Pi now detects Antigravity connection failures and notifies you when Google is reachable again. Queue a one-time follow-up with `/agy recover <message>` without replaying the interrupted prompt.
+
+### Changed
+
+- Leave Pi session naming to Pi by default instead of copying Antigravity's ACP session_info_update titles; set syncSessionTitle to true in antigravity.json or PI_AGY_SYNC_SESSION_TITLE=true to restore Antigravity title sync.
+- Use Antigravity's native ACP steering (sending another session/prompt without session/cancel) when pressing Enter during a running turn, removing the deferred-message toast and yielding quiet background-waiting turns cleanly so steering matches standard Pi while keeping background tasks and subagents running.
+- Lazy-load heavy ACP runtime, command, and model-discovery modules on first Antigravity use to cut Pi startup overhead
+
+### Fixed
+
+- Strip Antigravity's injected 503 high-traffic capacity warning banner from assistant message text outside fenced code blocks while keeping structured turn outcome errors intact.
+- Reuse fresh disk model cache during startup refresh, serialize catalog probes across Pi processes, evict standalone probe launchers immediately, and run the idle-release timer only while agy processes are live.
+- Strip Antigravity's injected Google RPC status error banners from assistant text outside fenced code blocks, classify opaque 404 NOT_FOUND backend failures with a clear message confirming the session stays intact, and fall back to a trailing status banner when SQLite error details are unavailable.
+
 ## 0.6.0 - 2026-12-01
 
 Upstream base: pi-antigravity-bridge 0.1.16.
