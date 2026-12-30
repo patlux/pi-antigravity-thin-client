@@ -1730,4 +1730,106 @@ describe("session coordination and resume edge cases", () => {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});
+
+	it("preserves context-filtered transcript count/digest when persistTurnAnchor receives unfiltered llmMessages", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-context-filter-anchor-"));
+		const mock = writeEdgeCaseMockAgy(root);
+		const config: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			agyBin: mock.bin,
+			geminiDir: path.join(root, ".gemini"),
+		};
+		const entries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
+		const piSessionId = "pi-sess-context-filter-anchor";
+
+		const startCoordinator = () => {
+			const pi = createStubPi({
+				onAppendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
+			});
+			const broker = new AgyTurnMirrorBroker();
+			const coordinator = new TurnCoordinator(pi, new AcpProcessManager(), broker, config);
+			coordinator.setActiveContext(
+				interactiveContext(root, { sessionManager: { getSessionId: () => piSessionId, getBranch: () => entries } }),
+			);
+			const mirrorTools = createAgyMirrorToolDefinitions(broker);
+			const tools = mirrorTools.map((t) => ({
+				name: t.name,
+				description: t.description,
+				parameters: t.parameters,
+			}));
+			return { coordinator, tools };
+		};
+
+		try {
+			const proc1 = startCoordinator();
+			try {
+				// Extension-internal custom messages (e.g. `remote-pi:*`) are stripped by `pi.on("context")`
+				// before `streamSimple`, but still appear in `turn_end`'s `event.context.llmMessages`.
+				const internalMsg1 = makeUser("Mesh name reassigned", 1);
+				const internalMsg2 = makeUser("Relay connected", 2);
+				const u1 = makeUser("SQLITE_NORMAL_TURN:turn1", 3);
+
+				const a1 = await proc1.coordinator
+					.streamSimple(
+						TEST_MODEL,
+						normalizeContext({ messages: [u1], tools: proc1.tools }),
+						{ sessionId: piSessionId },
+					)
+					.result();
+				assert.equal(a1.stopReason, "stop", a1.errorMessage);
+
+				await proc1.coordinator.persistTurnAnchor([internalMsg1, internalMsg2, u1, a1], piSessionId);
+				assert.equal(entries.length, 1);
+				const anchor1 = entries[0].data as { messageCount?: number };
+				assert.equal(anchor1.messageCount, 2);
+
+				// Turn 2 in the same process receives filtered messages again and must reuse the hot session.
+				const u2 = makeUser("SQLITE_NORMAL_TURN:turn2", 4);
+				const a2 = await proc1.coordinator
+					.streamSimple(
+						TEST_MODEL,
+						normalizeContext({ messages: [u1, a1, u2], tools: proc1.tools }),
+						{ sessionId: piSessionId },
+					)
+					.result();
+				assert.equal(a2.stopReason, "stop", a2.errorMessage);
+				assert.equal(a2.responseId, a1.responseId);
+
+				await proc1.coordinator.persistTurnAnchor(
+					[internalMsg1, internalMsg2, u1, a1, u2, a2],
+					piSessionId,
+				);
+				assert.equal(entries.length, 2);
+				const anchor2 = entries[1].data as { messageCount?: number };
+				assert.equal(anchor2.messageCount, 4);
+
+				await proc1.coordinator.dispose();
+
+				// Fresh Pi process (`pi --continue`) must resume cleanly using the filtered anchor.
+				fs.rmSync(mock.callsLog, { force: true });
+				const proc2 = startCoordinator();
+				try {
+					const u3 = makeUser("SQLITE_NORMAL_TURN:turn3", 5);
+					const a3 = await proc2.coordinator
+						.streamSimple(
+							TEST_MODEL,
+							normalizeContext({ messages: [u1, a1, u2, a2, u3], tools: proc2.tools }),
+							{ sessionId: piSessionId },
+						)
+						.result();
+					assert.equal(a3.stopReason, "stop", a3.errorMessage);
+					assert.equal(a3.responseId, a1.responseId);
+					const methods = readMockCalls(mock.callsLog).map((c) => c.method);
+					assert.ok(methods.includes("session/resume"), methods.join(","));
+					assert.ok(!methods.includes("session/new"), methods.join(","));
+				} finally {
+					await proc2.coordinator.dispose();
+				}
+			} finally {
+				await proc1.coordinator.dispose();
+			}
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
 });
