@@ -8,7 +8,7 @@
  * PI_AGY_BIN and the only `agy` on PATH (PATH holds just the mock and links to
  * `pi`, `node` and `tmux`), and Pi runs with `--offline` and without user extensions.
  *
- *   node scripts/e2e/resume.mjs [--extension <path to src/index.ts>] [--keep]
+ *   node scripts/e2e/resume.mjs [--extension <path to src/index.ts>] [--steering-only] [--keep]
  *
  * `--extension` runs an older checkout, e.g. to show a regression. Needs `pi`, `node`
  * and `tmux` on PATH.
@@ -30,7 +30,7 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, "..", "..");
-const SOCKET = "pi-agy-resume-e2e";
+const SOCKET = `pi-agy-resume-e2e-${process.pid}`;
 
 const args = process.argv.slice(2);
 const option = (name) => {
@@ -82,13 +82,13 @@ const prompts = (since) => calls().slice(since).filter((call) => call.method ===
 const conversationDb = (id) => path.join(env.gemini, "antigravity-cli", "conversations", `${id}.db`);
 
 let piCount = 0;
-async function startPi(extraArgs) {
+async function startPi(extraArgs, steerMode = "quiet") {
 	const target = `pi${++piCount}`;
 	tmux(
 		"new-session", "-d", "-s", target, "-x", "120", "-y", "40", "-c", env.work,
 		"env", "-i", `PATH=${env.PATH}`, `HOME=${env.home}`, "TERM=xterm-256color", "LANG=en_US.UTF-8",
 		`PI_CODING_AGENT_DIR=${env.agentDir}`, "PI_SKIP_VERSION_CHECK=1", "PI_TELEMETRY=0",
-		`PI_AGY_BIN=${path.join(env.bin, "agy")}`, `PI_AGY_GEMINI_DIR=${env.gemini}`,
+		`PI_AGY_BIN=${path.join(env.bin, "agy")}`, `PI_AGY_GEMINI_DIR=${env.gemini}`, `PI_AGY_STEER_MODE=${steerMode}`,
 		"pi", "--offline", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-mcp",
 		"-e", extension, "--model", "antigravity/gemini-4-neon:high", ...extraArgs,
 	);
@@ -107,10 +107,10 @@ async function waitFor(target, pattern, timeout = 20_000) {
 	}
 	throw new Error(`timed out after ${timeout} ms waiting for ${pattern} in ${target}:\n${pane(target)}`);
 }
-async function type(target, text) {
+async function type(target, text, submitKey = "Enter") {
 	tmux("send-keys", "-t", target, "-l", text);
 	await sleep(200);
-	tmux("send-keys", "-t", target, "Enter");
+	tmux("send-keys", "-t", target, submitKey);
 }
 async function quit(target) {
 	// Ctrl+D exits Pi when the editor is empty; Pi's exit ends the tmux session.
@@ -150,6 +150,44 @@ const promptsSent = (since) => prompts(since).map((call) => call.prompt);
 async function main() {
 	if (spawnSync("tmux", ["-L", SOCKET, "list-sessions"], { stdio: "ignore" }).status === 0) {
 		throw new Error(`tmux server ${SOCKET} still has sessions from an earlier run`);
+	}
+
+	if (args.includes("--steering-only")) {
+		for (const mode of ["silent", "quiet", "text", "series", "missing", "late", "legacy", "followup"]) {
+			const target = await startPi([], mode === "legacy" ? "legacy" : "quiet");
+			const mark = calls().length;
+			await type(target, `steer probe ${mode}`);
+			if (mode === "silent") {
+				const deadline = Date.now() + 5000;
+				while (!prompts(mark).length && Date.now() < deadline) await sleep(50);
+				assert.equal(prompts(mark).length, 1);
+			} else {
+				await waitFor(target, /PROBE_STARTED/);
+			}
+			await type(target, `adjust ${mode}`, mode === "followup" ? "M-Enter" : "Enter");
+			const deferred = ["text", "legacy", "followup"].includes(mode);
+			await waitFor(target, new RegExp(`turn=2 ${deferred ? "heard" : "steered"}: adjust ${mode}`), 8000);
+			const screen = pane(target);
+			const methods = calls().slice(mark).map((call) => call.method);
+			check(`steering: ${mode}`, () => {
+				assert.deepEqual(promptsSent(mark), [...typedPrompt(`steer probe ${mode}`), ...typedPrompt(`adjust ${mode}`)]);
+				assert.equal(methods.includes("session/cancel"), false);
+				assert.equal(screen.includes("PROBE_FINAL"), deferred);
+				assert.equal(screen.includes("Steering sent to ACP"), !deferred);
+				if (["series", "missing", "late"].includes(mode)) {
+					assert.ok(methods.includes("probe/done0") && methods.indexOf("probe/done0") < methods.lastIndexOf("session/prompt"));
+					assert.equal(methods.includes("probe/start1"), mode !== "series");
+				}
+				if (mode === "missing") assert.match(screen, /Tool outcome unknown/);
+				if (mode === "late") {
+					assert.match(screen, /PROBE_DONE_1/);
+					assert.match(screen, /PROBE_DONE_2/);
+					assert.doesNotMatch(screen, /Tool outcome unknown/);
+				}
+			});
+			await quit(target);
+		}
+		return;
 	}
 
 	// 1. A new Pi session and its first prompt.
