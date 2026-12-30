@@ -1094,6 +1094,31 @@ describe("SQLite turn outcome classifier and watermark inspection", () => {
 		assert.equal(classifyAntigravityTurnOutcome("end_turn", undefined, fixedNowMs), undefined);
 	});
 
+	it("identifies a failed Google generation dial without making Pi retry the original prompt", () => {
+		const host = "daily-cloudcode-pa.googleapis.com";
+		const request = `request failed: Post "https://${host}/v1internal:streamGenerateContent?alt=sse": dial tcp: `;
+		const failure = `${request}lookup ${host}: no such host`;
+		for (const payload of [failure, request + "connect: network is unreachable", request + "i/o timeout"]) {
+			const result = classifyAntigravityTurnOutcome("end_turn", payload);
+			assert.ok(result);
+			assert.equal(result.kind, "network");
+			assert.match(result.message, /not resent/i);
+			assert.equal(isRetryableAssistantError(makeFailedAssistant(result.message)), false);
+		}
+		for (const payload of [
+			failure.replace(host, host + ".example.org"),
+			failure.replace("streamGenerateContent", "loadCodeAssist"),
+			failure.replace("dial tcp: ", ""),
+			"lookup example.org: no such host",
+			"context deadline exceeded",
+			"UNAVAILABLE (code 503): " + failure,
+		]) {
+			assert.equal(classifyAntigravityTurnOutcome("end_turn", payload)?.kind, "api_error");
+		}
+		assert.equal(classifyAntigravityTurnOutcome("refusal", failure)?.kind, "quota");
+		assert.equal(classifyAntigravityTurnOutcome("end_turn", "RESOURCE_EXHAUSTED " + failure)?.kind, "quota");
+	});
+
 	it("filters prior-turn step_type=17 errors by watermark and rejects invalid session IDs", () => {
 		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-outcome-wm-"));
 		const cfg: BridgeConfig = {

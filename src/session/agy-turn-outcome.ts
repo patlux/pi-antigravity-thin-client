@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai";
 import type { AcpPromptStopReason } from "../acp/protocol.ts";
 import { type BridgeConfig, resolveAgyConversationsDir } from "../config.ts";
+import { failedGenerationHost, NETWORK_BANNER, NETWORK_ERROR } from "./network-error.ts";
 import { openSqliteReadOnly } from "./sqlite-read-only.ts";
 
 /**
@@ -69,6 +70,7 @@ export type AntigravityTurnOutcomeKind =
 	| "validation_required"
 	| "subscription_required"
 	| "not_found"
+	| "network"
 	| "api_error";
 
 export interface AntigravityTurnOutcome {
@@ -77,6 +79,7 @@ export interface AntigravityTurnOutcome {
 	readonly message: string;
 	readonly resetAt?: string;
 	readonly validationUrl?: string;
+	readonly networkHost?: string;
 }
 
 export interface InspectAntigravityTurnOutcomeParams {
@@ -515,6 +518,11 @@ export function classifyAntigravityTurnOutcome(
 			httpStatus,
 			message: toNonRetryableApiErrorMessage(apiError.message),
 		};
+	}
+
+	const networkHost = failedGenerationHost(text);
+	if (networkHost || text.trim() === NETWORK_BANNER) {
+		return { kind: "network", httpStatus: 503, message: NETWORK_ERROR, networkHost };
 	}
 
 	return {

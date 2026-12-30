@@ -13,6 +13,7 @@ import {
 	type Usage,
 } from "@earendil-works/pi-ai";
 import type { AcpPromptStopReason, AcpPromptUsage } from "../acp/protocol.ts";
+import { NETWORK_BANNER } from "../session/network-error.ts";
 
 /**
  * 精确匹配 AGY CLI 在配额耗尽未恢复时注入正文的告警行（必带 `⚠` 告警前缀，避免误杀正文中普通讨论 429 的说明）。
@@ -74,6 +75,7 @@ function isInjectedStatusErrorLine(line: string): boolean {
 	const trimmed = line.trim();
 	if (!trimmed || isQuotaExhaustedLine(trimmed)) return false;
 	return (
+		trimmed === `⚠ ${NETWORK_BANNER}` ||
 		TRANSIENT_HIGH_TRAFFIC_LINE_REGEX.test(trimmed) ||
 		INJECTED_STATUS_ERROR_LINE_REGEX.test(trimmed)
 	);

@@ -1,9 +1,12 @@
 import * as assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
+import timers from "node:timers/promises";
+import tls from "node:tls";
 import {
 	normalizeContext,
 	type AssistantMessage,
@@ -209,6 +212,7 @@ function appendFinishedAutonomousTurn(transcriptFile: string, agySessionId: stri
 
 interface RecordedCall {
 	method: string;
+	prompt?: string;
 	sessionId?: string;
 }
 
@@ -258,7 +262,7 @@ rl.on("line", (line) => {
 	const msg = JSON.parse(line);
 	if (!msg.method) return;
 	const p = msg.params ?? {};
-	log({ method: msg.method, sessionId: p.sessionId });
+	log({ method: msg.method, sessionId: p.sessionId, prompt: p.prompt?.[0]?.text });
 	const reply = (result) => send({ jsonrpc: "2.0", id: msg.id, result });
 
 	if (msg.method === "initialize") {
@@ -286,6 +290,24 @@ rl.on("line", (line) => {
 	}
 	if (msg.method === "session/prompt") {
 		const promptText = (p.prompt ?? []).map((b) => (b.type === "text" ? b.text : "")).join(" ");
+		if (promptText === "mock outage" || promptText === "mock banner only") {
+			const db = new DatabaseSync(path.join(convDir, p.sessionId + ".db"));
+			const insert = db.prepare("INSERT INTO steps (step_type, status, step_payload) VALUES (?, 3, ?)");
+			insert.run(14, null);
+			insert.run(101, null);
+			if (promptText === "mock outage") {
+				const payload = Buffer.from('request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": dial tcp: lookup daily-cloudcode-pa.googleapis.com: no such host');
+				for (let i = 0; i < 9; i++) insert.run(17, payload);
+			}
+			db.close();
+			send({ jsonrpc: "2.0", method: "session/update", params: {
+				sessionId: p.sessionId, update: { sessionUpdate: "agent_message_chunk", content: {
+					type: "text", text: "Progress.\\n⚠ There was a network issue connecting to the server, please try again.\\n",
+				} },
+			} });
+			reply({ stopReason: "end_turn" });
+			return;
+		}
 		send({
 			jsonrpc: "2.0",
 			method: "session/update",
@@ -335,6 +357,7 @@ function readCallsLog(callsLog: string): RecordedCall[] {
 			}
 			return {
 				method: parsed.method,
+				prompt: typeof parsed.prompt === "string" ? parsed.prompt : undefined,
 				sessionId: typeof parsed.sessionId === "string" ? parsed.sessionId : undefined,
 			};
 		});
@@ -881,6 +904,163 @@ describe("extension lifecycle hooks (src/index.ts)", () => {
 			else process.env.PI_AGY_BIN = prevBin;
 			if (prevGemini === undefined) delete process.env.PI_AGY_GEMINI_DIR;
 			else process.env.PI_AGY_GEMINI_DIR = prevGemini;
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("recovers an anchored outage with one new user message, never by replaying the interrupted turn", async (t) => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-recovery-"));
+		const geminiDir = path.join(root, ".gemini");
+		const callsLog = path.join(root, "calls.log");
+		const overrides = {
+			PI_CODING_AGENT_DIR: path.join(root, "agent"),
+			PI_AGY_BIN: writeLifecycleMockAgy(root, geminiDir, callsLog),
+			PI_AGY_GEMINI_DIR: geminiDir,
+		};
+		for (const [key, value] of Object.entries(overrides)) {
+			const previous = process.env[key];
+			process.env[key] = value;
+			t.after(() => {
+				if (previous === undefined) delete process.env[key];
+				else process.env[key] = previous;
+			});
+		}
+		class Socket extends EventEmitter {
+			authorized = true;
+			destroyed = false;
+			unref() {}
+			destroy() { this.destroyed = true; }
+		}
+		const sockets: Socket[] = [];
+		const destinations: unknown[] = [];
+		t.mock.method(tls, "connect", (options: unknown) => {
+			destinations.push(options);
+			const socket = new Socket();
+			sockets.push(socket);
+			return socket;
+		});
+		const harness = createExtensionHarness();
+		const sent: unknown[] = [];
+		harness.pi.sendUserMessage = (content) => { sent.push(content); };
+		antigravityBridgeExtension(harness.pi);
+		const agy = harness.commands.get("agy");
+		const provider = harness.providers.get(ANTIGRAVITY_PROVIDER_ID);
+		assert.ok(agy && provider?.streamSimple);
+		const stream = provider.streamSimple;
+		const tools = createAgyMirrorToolDefinitions(new AgyTurnMirrorBroker());
+		const sessionId = "pi-offline";
+		const branch: SessionEntry[] = [];
+		const { ctx, ui } = createUiContext({ cwd: root, piSessionId: sessionId, branch });
+		let idle = true;
+		let queued = false;
+		ctx.isIdle = () => idle;
+		ctx.hasPendingMessages = () => queued;
+		const messages: Array<UserMessage | AssistantMessage> = [];
+		const prompt = async (content: string, recovery?: string, aborted = false) => {
+			idle = false;
+			await harness.emit("input", { source: "interactive", text: content }, ctx);
+			await harness.emit("before_agent_start", {}, ctx);
+			if (recovery) await agy.handler("recover " + recovery, ctx);
+			messages.push({ role: "user", content, timestamp: Date.now() });
+			const answer = await stream(TEST_MODEL, normalizeContext({ messages, tools }), { sessionId }).result();
+			messages.push(answer);
+			const id = String(messages.length);
+			branch.push({ type: "message", id, parentId: null, timestamp: new Date().toISOString(), message: answer });
+			await harness.emit("turn_end", {
+				message: answer, messageEntryId: id, context: { llmMessages: messages },
+				outcome: answer.stopReason === "error" ? "error" : "completed",
+			}, ctx);
+			await harness.emit("agent_end", {}, ctx);
+			idle = true;
+			await harness.emit("agent_settled", { aborted }, ctx);
+			return answer;
+		};
+		const recover = async () => {
+			const socket = sockets.at(-1);
+			assert.ok(socket && !socket.destroyed);
+			socket.emit("secureConnect");
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.ok(socket.destroyed);
+			assert.equal(ui.statuses.filter((s) => s.key === "agy-network").at(-1)?.text, undefined);
+		};
+		try {
+			// Avoid catalog discovery during startup. The run itself has an interactive context.
+			await harness.emit("session_start", {}, createUiContext({ cwd: root, piSessionId: sessionId, hasUI: false }).ctx);
+			const instruction = "Check completed work.  Only finish pending items.";
+			const failed = await prompt("mock outage", instruction);
+			assert.equal(failed.stopReason, "error", failed.errorMessage);
+			assert.match(failed.errorMessage ?? "", /not resent/i);
+			assert.deepEqual(sent, []);
+			const host = "daily-cloudcode-pa.googleapis.com";
+			assert.deepEqual(destinations, [{ host, servername: host, port: 443, rejectUnauthorized: true }]);
+			// Simulate 14 minutes without DNS, then a verified TLS handshake.
+			let now = Date.now();
+			const clock = t.mock.method(Date, "now", () => now);
+			const sleep = t.mock.method(timers, "setTimeout", async (ms: number) => { now += ms; });
+			for (let i = 0; i < 28; i++) {
+				const socket = sockets.at(-1);
+				assert.ok(socket && !socket.destroyed);
+				socket.emit("error", new Error("ENOTFOUND"));
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.ok(socket.destroyed);
+				assert.deepEqual(sent, []);
+			}
+			assert.equal(sockets.length, 29);
+			await recover();
+			clock.mock.restore();
+			sleep.mock.restore();
+			assert.deepEqual(sent, [instruction]);
+			assert.equal((await prompt(instruction)).stopReason, "stop");
+			const calls = readCallsLog(callsLog).filter((call) => call.method === "session/prompt");
+			assert.deepEqual(calls.map((call) => call.prompt), ["mock outage", instruction]);
+			const agyId = calls[0].sessionId;
+			assert.ok(agyId && agyId === calls[1].sessionId);
+
+			// A successful run consumes its unused instruction. No made-up prompt on the next loss.
+			await prompt("healthy", "must not carry over");
+			await prompt("mock outage");
+			await recover();
+			assert.match(ui.notes.at(-1)?.message ?? "", /reachable again/);
+			assert.deepEqual(sent, [instruction]);
+
+			await prompt("mock outage");
+			await agy.handler("recover new instruction", ctx);
+			await recover();
+			assert.deepEqual(sent, [instruction, "new instruction"]);
+
+			const probeCount = sockets.length;
+			await prompt("mock outage", "aborted", true);
+			await prompt("mock banner only", "no database proof");
+			assert.equal(sockets.length, probeCount);
+			for (const event of ["session_tree", "model_select", "input", "cancel"]) {
+				await prompt("mock outage", "must be cancelled");
+				if (event === "cancel") await agy.handler("recover --cancel", ctx);
+				else await harness.emit(event, {}, ctx);
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.ok(sockets.at(-1)?.destroyed, event);
+			}
+			await prompt("mock outage", "queued input wins");
+			queued = true;
+			await recover();
+			queued = false;
+			await prompt("mock outage", "expired while sleeping");
+			const expired = Date.now() + 31 * 60_000;
+			const jump = t.mock.method(Date, "now", () => expired);
+			await recover();
+			jump.mock.restore();
+			assert.match(ui.notes.at(-1)?.message ?? "", /Stopped checking/);
+			await prompt("mock outage", "background task still active");
+			const running = writeRunningTaskTranscript(geminiDir, agyId);
+			await recover();
+			assert.match(ui.notes.at(-1)?.message ?? "", /background work/i);
+			fs.unlinkSync(running);
+			await prompt("mock outage", "other client advanced");
+			appendConversationSteps(geminiDir, agyId, [14, 15]);
+			await recover();
+			assert.match(ui.notes.at(-1)?.message ?? "", /No recovery message sent/);
+			assert.deepEqual(sent, [instruction, "new instruction"]);
+		} finally {
+			await harness.emit("session_shutdown", {}, ctx);
 			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});

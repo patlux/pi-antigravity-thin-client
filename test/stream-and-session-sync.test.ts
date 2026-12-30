@@ -1231,6 +1231,16 @@ describe("会话摘要、历史重放与 SQLite 只读快照分叉", () => {
 		assert.ok(fct.safeText.includes("Inline: ⚠ Our servers"));
 		assert.equal(fencedTrafficFilter.peekTrailingStatusError(), undefined);
 
+		const networkBanner = "There was a network issue connecting to the server, please try again.";
+		const offline = new QuotaSoftErrorFilter();
+		assert.equal(offline.push("Saved.\n⚠ There was a network ").safeText, "Saved.\n");
+		assert.equal(offline.push(networkBanner.slice("There was a network ".length)).safeText, "");
+		assert.equal(offline.peekTrailingStatusError(), networkBanner);
+		assert.equal(offline.push("\nRecovered.\n").safeText, "Recovered.\n");
+		assert.equal(offline.peekTrailingStatusError(), undefined);
+		const examples = "```\n⚠ " + networkBanner + "\n```\nInline: ⚠ " + networkBanner + "\n";
+		assert.equal(offline.push(examples).safeText, examples);
+
 		// 1c. QuotaSoftErrorFilter: strip AGY 1.5 Google RPC status-error banners (e.g. NOT_FOUND 404,
 		// INTERNAL 500) outside fenced code blocks, track trailingStatusError for fallback when no
 		// reply text follows, and clear it once real output recovers.

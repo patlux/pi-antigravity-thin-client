@@ -17,6 +17,7 @@ import { Markdown } from "@earendil-works/pi-tui";
 import type { AcpTierInfo } from "./acp/protocol.ts";
 import type { AcpProcessManager } from "./acp/process-manager.ts";
 import type { BackgroundActivityController } from "./background/background-controller.ts";
+import type { NetworkRecovery } from "./background/network-recovery.ts";
 import {
 	ANTIGRAVITY_API_ID,
 	ANTIGRAVITY_BASE_URL,
@@ -62,6 +63,7 @@ interface AgyRuntime {
 	mirrorBroker: AgyTurnMirrorBroker;
 	coordinator: TurnCoordinator;
 	background: BackgroundActivityController;
+	recovery: NetworkRecovery;
 	idleReleaser: IdleAgyReleaser;
 }
 
@@ -147,12 +149,14 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 					{ AgyTurnMirrorBroker },
 					{ TurnCoordinator },
 					{ BackgroundActivityController },
+					{ NetworkRecovery },
 					{ IdleAgyReleaser },
 				] = await Promise.all([
 					import("./acp/process-manager.ts"),
 					import("./tools/agy-mirror-tools.ts"),
 					import("./session/turn-coordinator.ts"),
 					import("./background/background-controller.ts"),
+					import("./background/network-recovery.ts"),
 					import("./session/idle-release.ts"),
 				]);
 				const processManager = new AcpProcessManager();
@@ -186,6 +190,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 					mirrorBroker,
 					coordinator,
 					background,
+					recovery: new NetworkRecovery(pi, coordinator),
 					idleReleaser,
 				};
 				return runtime;
@@ -490,6 +495,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 				processManager: rt.processManager,
 				coordinator: rt.coordinator,
 				onRefreshProviderModels: refreshAndReRegisterModels,
+				recovery: rt.recovery,
 				onLogout: () => {
 					rt.background.stop();
 				},
@@ -516,6 +522,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	let activePiSessionId: string | undefined;
 
 	pi.on("session_start", async (_event, ctx) => {
+		runtime?.recovery.cancel();
 		let nextPiSessionId: string | undefined;
 		try {
 			nextPiSessionId = ctx.sessionManager?.getSessionId?.();
@@ -581,6 +588,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("model_select", (_event, ctx) => {
+		runtime?.recovery.cancel();
 		latestContext = ctx;
 		toolActivation.syncForContext(ctx, runtime?.coordinator.config ?? currentConfig);
 		if (runtime) {
@@ -616,6 +624,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("before_agent_start", (_event, ctx) => {
+		runtime?.recovery.cancel();
 		latestContext = ctx;
 		toolActivation.syncForContext(ctx, runtime?.coordinator.config ?? currentConfig);
 		if (runtime) {
@@ -625,6 +634,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("input", (event, ctx) => {
+		runtime?.recovery.cancel();
 		if (
 			runtime &&
 			ctx.model?.provider === ANTIGRAVITY_PROVIDER_ID &&
@@ -661,7 +671,8 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 			}
 			if (stopReason === "aborted" || stopReason === "error") {
 				const visible = extractVisibleMessages(event.context.llmMessages);
-				await rt.coordinator.persistTurnAnchor(visible, ctx.sessionManager.getSessionId());
+				const anchor = await rt.coordinator.persistTurnAnchor(visible, ctx.sessionManager.getSessionId());
+				rt.recovery.noteFailure(ctx, event, anchor);
 			}
 			updateAntigravityStatusBar(ctx, rt.coordinator.config, rt.coordinator.getTelemetrySnapshot());
 			return;
@@ -671,6 +682,10 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		updateAntigravityStatusBar(ctx, rt.coordinator.config, rt.coordinator.getTelemetrySnapshot());
 	});
 
+	pi.on("agent_settled", (event, ctx) => {
+		runtime?.recovery.settled(ctx, event.aborted);
+	});
+
 	pi.on("agent_end", (_event, ctx) => {
 		if (!runtime) return;
 		runtime.coordinator.cancelActiveTurnForPiSession(ctx.sessionManager.getSessionId());
@@ -678,6 +693,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_compact", async (_event, ctx) => {
+		runtime?.recovery.cancel();
 		if (!runtime) return;
 		runtime.background.stop();
 		await runtime.coordinator.invalidatePiSession(ctx.sessionManager.getSessionId());
@@ -685,6 +701,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
+		runtime?.recovery.cancel();
 		latestContext = ctx;
 		if (!runtime) return;
 		runtime.coordinator.setActiveContext(ctx);
@@ -698,6 +715,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		backgroundRefreshController = undefined;
 		const rt = runtime ?? (runtimePromise ? await runtimePromise.catch(() => undefined) : undefined);
 		if (!rt) return;
+		rt.recovery.cancel();
 		rt.idleReleaser.stop();
 		rt.background.stop();
 		await rt.coordinator.dispose();

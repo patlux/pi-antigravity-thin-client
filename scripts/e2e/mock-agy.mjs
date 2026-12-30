@@ -155,6 +155,18 @@ rl.on("line", (line) => {
 				runningPrompts.set(p.sessionId, msg.id);
 				return;
 			}
+			if (text === "lose connectivity omicron") {
+				appendSteps(p.sessionId, [14, 21]);
+				update(p.sessionId, { sessionUpdate: "tool_call", toolCallId: "before-outage", title: "echo saved", kind: "execute", status: "pending", rawInput: { CommandLine: "echo saved" } });
+				update(p.sessionId, { sessionUpdate: "tool_call_update", toolCallId: "before-outage", status: "completed", rawOutput: "MOCK WORK SAVED" });
+				setTimeout(() => {
+					const payload = 'request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": dial tcp: lookup daily-cloudcode-pa.googleapis.com: no such host';
+					appendSteps(p.sessionId, [101, { type: 17, payload }]);
+					update(p.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ There was a network issue connecting to the server, please try again.\n" } });
+					reply({ stopReason: "end_turn" });
+				}, 2500);
+				return;
+			}
 			if (text.startsWith("fail after a tool")) {
 				appendSteps(p.sessionId, [
 					14,

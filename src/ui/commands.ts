@@ -22,6 +22,7 @@ import {
 	resolveAgyBinary,
 } from "../acp/binary-resolver.ts";
 import { type AcpProcessManager, AcpRpcError } from "../acp/process-manager.ts";
+import type { NetworkRecovery } from "../background/network-recovery.ts";
 import type {
 	AcpSessionListResult,
 	AcpSessionLoadResult,
@@ -63,6 +64,7 @@ import {
 export { THIN_CLIENT_FIXED_MODE, ToolActivationController };
 
 export interface CommandDependencies {
+	recovery?: Pick<NetworkRecovery, "command" | "cancel">;
 	pi: ExtensionAPI;
 	processManager: AcpProcessManager;
 	coordinator: TurnCoordinator;
@@ -118,7 +120,12 @@ export async function executeAntigravityCommand(
 		.filter((s) => s.length > 0);
 	const sub = (tokens[0] ?? "status").toLowerCase();
 
+	if (["agent-mode", "login", "logout", "sessions", "import"].includes(sub)) deps.recovery?.cancel();
 	switch (sub) {
+		case "recover": {
+			deps.recovery?.command(ctx, rawArgs.trim().slice(sub.length).trim());
+			return;
+		}
 		case "status": {
 			await handleStatusSubcommand(ctx, coordinator);
 			return;
@@ -161,7 +168,7 @@ export async function executeAntigravityCommand(
 		}
 		default: {
 			ctx.ui.notify(
-				`Unknown subcommand "${sub}". Available: status, agent-mode, refresh, sessions, login, logout`,
+				`Unknown subcommand "${sub}". Available: status, agent-mode, refresh, recover, sessions, login, logout`,
 				"warning",
 			);
 		}

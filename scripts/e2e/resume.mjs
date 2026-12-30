@@ -385,6 +385,38 @@ async function main() {
 	});
 	await quit(target);
 
+	// 11. Only this disposable Pi process sees a fake TLS handshake. Require the stub
+	// to have loaded before triggering the failure so no real connection is attempted.
+	const mockNetwork = path.join(env.root, "mock-network.mjs");
+	fs.writeFileSync(mockNetwork, `
+		import tls from "node:tls";
+		import { EventEmitter } from "node:events";
+		export default function (pi) {
+			tls.connect = () => {
+				const socket = Object.assign(new EventEmitter(), { authorized: true, unref() {}, destroy() {} });
+				setImmediate(() => socket.emit("secureConnect"));
+				return socket;
+			};
+			pi.on("session_start", (_, ctx) => ctx.ui.notify("Mock TLS ready", "info"));
+		}
+	`);
+	target = await startPi(["-e", mockNetwork]);
+	await waitFor(target, /Mock TLS ready/);
+	mark = calls().length;
+	await type(target, "lose connectivity omicron");
+	await waitFor(target, /echo saved/);
+	await type(target, "/agy recover finish remaining work pi");
+	await waitFor(target, /turn=2 heard: finish remaining work pi/);
+	show("11: one-shot recovery after a tool", target);
+	check("11 sends the queued user message once on the same conversation", () => {
+		assert.deepEqual(promptsSent(mark), [
+			...typedPrompt("lose connectivity omicron"),
+			...typedPrompt("finish remaining work pi"),
+		]);
+		assert.equal(prompts(mark)[0].sessionId, prompts(mark)[1].sessionId);
+	});
+	await quit(target);
+
 	check("only the expected prompts reached agy", () =>
 		assert.deepEqual(promptsSent(0), [
 			...typedPrompt("first question alpha"),
@@ -400,6 +432,8 @@ async function main() {
 			...typedPrompt("steer mid tool mu"),
 			...typedPrompt("run a background task nu"),
 			...typedPrompt("steer during bg xi"),
+			...typedPrompt("lose connectivity omicron"),
+			...typedPrompt("finish remaining work pi"),
 		]));
 }
 

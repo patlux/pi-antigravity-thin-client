@@ -60,6 +60,18 @@ Do not install it together with `pi-antigravity-bridge`. Both register the same 
 2. Select an `antigravity/…` model before the first message (`/model` or Ctrl+P, or `--model antigravity/…` in headless runs).
 3. Send your prompts (interactively, via `pi -p`, RPC, subagents, workflows, `/goal`, or extensions).
 
+### Recover from a network outage
+
+If Antigravity records a DNS failure, an unreachable route or a connection timeout while dialing Google's generation endpoint, the interactive Pi terminal shows `agy · offline`. Pi checks the affected Google endpoint about every 30 seconds for up to 30 minutes. It only opens a verified TLS connection on port 443, without sending an API request, credentials or conversation data. Once the endpoint is reachable again, Pi notifies you. **It never resends your original prompt.**
+
+For an unattended run, type a new follow-up while Antigravity is working or while Pi is waiting for connectivity:
+
+```text
+/agy recover Check what already finished, verify any uncertain results, then continue only the remaining work.
+```
+
+Pi keeps that message in memory for this run only. It sends it at most once as a new user message, and only after a recorded connection failure with an unchanged conversation checkpoint, no queued input and no unfinished turn-blocking tasks. A warning in the output alone cannot trigger delivery. A new prompt, session or model change, tree navigation, compaction, shutdown or `/agy recover --cancel` clears the queue. If the run succeeds, Pi discards the message.
+
 ### Continue a conversation
 
 - **A Pi session:** open it again (`/resume`, `pi --continue`) and send the next prompt. Pi reopens the same Antigravity conversation with `session/resume` and sends only the new prompt; nothing goes out before that. Turns Antigravity took on its own after your last prompt stay part of the conversation.
@@ -122,7 +134,7 @@ All interface texts are in English. Upstream's texts were Chinese and are transl
 
 `node scripts/screenshots/capture.mjs` takes the screenshots again. It runs Pi with this package against a scripted stand-in for `agy` (`scripts/screenshots/mock-agy.mjs`) in a temporary home, so nothing reaches Antigravity. It needs `pi` and `tmux`, and `resvg` with fixed fonts for the PNG files (through `nix` when they are not on `PATH`).
 
-`npm run test:e2e-resume` checks [continuing a conversation](#continue-a-conversation) and headless mode in the real Pi: `pi --continue` after Antigravity worked on its own, a forked Pi session that must refuse, `/agy sessions`, the next prompt after stopping or failing a turn in which agy already ran a tool, and a headless `pi -p` run. It runs against its own stand-in for `agy` (`scripts/e2e/mock-agy.mjs`) in a temporary home whose `PATH` has no other `agy`, and checks every ACP request the stand-in got. It needs `pi` and `tmux`.
+`npm run test:e2e-resume` checks [continuing a conversation](#continue-a-conversation) and headless mode in the real Pi: `pi --continue` after Antigravity worked on its own, a forked Pi session that must refuse, `/agy sessions`, the next prompt after stopping or failing a turn in which agy already ran a tool, one-shot outage recovery with a mock TLS connection, and a headless `pi -p` run. It runs against its own stand-in for `agy` (`scripts/e2e/mock-agy.mjs`) in a temporary home whose `PATH` has no other `agy`, and checks every ACP request the stand-in got. It needs `pi` and `tmux`.
 
 ## Upstream
 

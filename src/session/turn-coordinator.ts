@@ -856,7 +856,7 @@ export class TurnCoordinator {
 	async persistTurnAnchor(
 		messagesSnapshot?: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
 		piSessionId?: string,
-	): Promise<void> {
+	): Promise<AgySessionAnchor | undefined> {
 		const tail =
 			messagesSnapshot && messagesSnapshot.length > 0
 				? messagesSnapshot[messagesSnapshot.length - 1]
@@ -937,6 +937,7 @@ export class TurnCoordinator {
 		try {
 			this.pi.appendEntry(AGY_SESSION_ANCHOR_CUSTOM_TYPE, anchor);
 			ledger.anchoredTranscriptDigest = anchor.transcriptDigest;
+			return anchor;
 		} catch {
 			// 非持久化模式或只读上下文下忽略
 		}
