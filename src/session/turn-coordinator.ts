@@ -20,6 +20,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { AcpRequestTimeoutError, BRIDGE_AGENT_NAME, type AcpClientConnection, type AcpProcessManager } from "../acp/process-manager.ts";
+import { TurnProgress } from "../ui/turn-progress.ts";
 import { AcpUpdateTrace } from "../acp/update-trace.ts";
 import {
 	AUXILIARY_REFUSED,
@@ -478,6 +479,7 @@ export class TurnCoordinator {
 	private latestTier?: AcpTierInfo;
 	/** Local `session/update` trace, enabled with `PI_AGY_TRACE`. */
 	readonly updateTrace = new AcpUpdateTrace();
+	readonly progress = new TurnProgress();
 	private outOfTurnListener?: (agySessionId: string, update: AcpSessionUpdatePayload) => void;
 	private turnBlockingWorkChecker?: (agySessionId: string) => boolean | undefined;
 	private turnEndedListener?: (agySessionId: string) => void;
@@ -526,6 +528,9 @@ export class TurnCoordinator {
 
 	setActiveContext(ctx: ExtensionContext | undefined): void {
 		this.activeContext = ctx;
+		if (ctx?.model?.provider !== ANTIGRAVITY_PROVIDER_ID || !this.progress.snapshot(this.resolveCurrentPiSessionKey())) {
+			this.progress.stop();
+		}
 		this.mirrorBroker.setFallbackUiContext(ctx);
 		updateAntigravityStatusBar(ctx, this.currentConfig, this.getTelemetrySnapshot());
 	}
@@ -803,6 +808,7 @@ export class TurnCoordinator {
 	}
 
 	private finishActivePump(ledger: ManagedSessionLedger): void {
+		this.progress.stop(ledger.piSessionKey);
 		this.clearSteerYieldTimer(ledger.activePump);
 		this.pendingSteerInputs.delete(ledger.piSessionKey);
 		const maxStep = snapshotTurnStepWatermark(this.currentConfig, ledger.agySessionId);
@@ -1118,6 +1124,7 @@ export class TurnCoordinator {
 
 	/** 驱逐已卡死的后端连接与会话绑定，确保下一轮消息能通过健康新进程正常响应 */
 	private async discardWedgedLedger(ledger: ManagedSessionLedger): Promise<void> {
+		this.progress.stop(ledger.piSessionKey);
 		this.ledgers.delete(ledger.piSessionKey);
 		this.ledgersByAgyId.delete(ledger.agySessionId);
 
@@ -1244,6 +1251,11 @@ export class TurnCoordinator {
 		) {
 			const now = Date.now();
 			ledger.activePump.lastActivityAtMs = now;
+			try {
+				this.progress.update(ledger.piSessionKey, update);
+			} catch {
+				// A malformed display update must not interrupt ACP event delivery.
+			}
 			if (
 				update.sessionUpdate === "agent_message_chunk" ||
 				update.sessionUpdate === "agent_thought_chunk" ||
@@ -3752,6 +3764,9 @@ export class TurnCoordinator {
 			return false;
 		}
 		ledger.activePump = pump;
+		if (ledger.piSessionKey === this.resolveCurrentPiSessionKey()) {
+			this.progress.start(ledger.piSessionKey, this.activeContext, model.id);
+		}
 		const { sessionId, prompt } = payload;
 		this.startTrackedSessionPrompt(ledger, pump, { sessionId, prompt });
 		if (options?.onResponse) {
@@ -4957,6 +4972,7 @@ export class TurnCoordinator {
 	}
 
 	private async teardownLedger(ledger: ManagedSessionLedger): Promise<void> {
+		this.progress.stop(ledger.piSessionKey);
 		this.ledgers.delete(ledger.piSessionKey);
 		this.ledgersByAgyId.delete(ledger.agySessionId);
 

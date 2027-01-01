@@ -100,6 +100,10 @@ The screenshots show Pi with this package; a scripted stand-in plays Antigravity
 
 Shell cards highlight exit codes separately from ACP completion. Long results show the beginning and the end. When Antigravity supplies a file preview, use the displayed `/agy output <step>` in the active conversation to inspect the local output. This terminal-only viewer reads at most the last 1 MiB, strips terminal controls and never adds the file to the chat. Use arrows, PgUp/PgDn, Home/End and Esc.
 
+### Long turns
+
+After 15 seconds, a live panel above the editor shows elapsed time, tool calls, files with completed diffs, and the last activity. When Antigravity supplies a plan, it also shows the completed step count and active step. This panel disappears at the end of the turn and makes no model requests.
+
 ### Background tasks
 
 Antigravity moves long commands and `schedule` timers into background tasks. A widget above the editor lists each running task with its run time, the last line of its log or the timer countdown. The footer shows `agy ⏳ <count>`.
