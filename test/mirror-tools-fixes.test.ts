@@ -281,6 +281,20 @@ describe("mirror tool renderers and timestamp header stripping", () => {
 		);
 	});
 
+	it("distinguishes shell exit codes from ACP completion without scanning command output", () => {
+		const render = getMirrorToolRenderers("agy_bash").renderResult;
+		assert.ok(render);
+		function show(text: string, isPartial = false) {
+			assert.ok(render);
+			return render({ content: [{ type: "text", text }], details: { status: "completed" } },
+				{ expanded: false, isPartial }, theme, makeRenderContext()).render(130).join("\n");
+		}
+		assert.match(show("Created At: now\nCommand exited with code 1.\n\nCommand output:\nfailed"), /<error>.*exit 1.*<\/error>/);
+		assert.match(show("Command exited with code 0."), /<success>.*exit 0/);
+		assert.doesNotMatch(show("Command output:\nCommand exited with code 1."), /exit 1/);
+		assert.doesNotMatch(show("Command exited with code 1.", true), /exit 1/);
+	});
+
 	it("renders Running... for partial agy_bash results containing only timestamps, and empty output when completed", () => {
 		const renderResult = getMirrorToolRenderers("agy_bash").renderResult;
 		assert.ok(renderResult);

@@ -406,6 +406,15 @@ export function getMirrorToolRenderers(toolName: AgyMirrorToolName): ToolRendere
 					return new Text("", 0, 0);
 				}
 				const lines = bodyText.split("\n");
+				if (!options.isPartial) {
+					const match = /^Command exited with code (-?\d+)\.\r?$/.exec(lines[0]);
+					if (match) {
+						const code = match[1];
+						lines[0] = theme.fg(code === "0" && !context.isError ? "success" : "error",
+							code === "0" ? "✓ exit 0" : `✗ exit ${code}`);
+						if (lines[1]?.trim() === "" && lines[2]?.trim() === "Command output:") lines.splice(1, 2);
+					}
+				}
 				if (!options.expanded && options.isPartial && lines.length > BASH_STREAMING_TAIL_LINES) {
 					const tail = lines.slice(-BASH_STREAMING_TAIL_LINES);
 					const skipped = lines.length - tail.length;
