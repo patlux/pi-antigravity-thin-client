@@ -2,6 +2,17 @@
 
 Fork releases of pi-antigravity-thin-client. Versions follow SemVer; entries come from the Markdown changesets in `.changeset/`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the release workflow. The upstream changelog of pi-antigravity-bridge is in [docs/upstream/CHANGELOG.md](docs/upstream/CHANGELOG.md).
 
+## 0.9.0 - 2027-01-02
+
+Upstream base: pi-antigravity-bridge 0.1.16.
+
+### Added
+
+- Show elapsed time, the active plan step, tool and diff counts and recent activity above the editor during long turns.
+- Expand /agy status with current work, recovery and checkpoint information. Use /agy diagnostics to inspect recent connection timings and error categories without recording message content.
+- Use /agy tasks to inspect running commands, scheduled work and the last 20 finished tasks, and open their local command logs without prompting Antigravity.
+- Show a local summary after a cancellation or failed turn, including confirmed tool completions, diff counts, remaining background tasks and checkpoint status.
+
 ## 0.8.0 - 2027-01-02
 
 Upstream base: pi-antigravity-bridge 0.1.16.
