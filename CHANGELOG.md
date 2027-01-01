@@ -2,6 +2,19 @@
 
 Fork releases of pi-antigravity-thin-client. Versions follow SemVer; entries come from the Markdown changesets in `.changeset/`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the release workflow. The upstream changelog of pi-antigravity-bridge is in [docs/upstream/CHANGELOG.md](docs/upstream/CHANGELOG.md).
 
+## 0.8.0 - 2027-01-02
+
+Upstream base: pi-antigravity-bridge 0.1.16.
+
+### Added
+
+- Show the start and end of long shell output and open a bounded, local-only log viewer with /agy output <step> for truncated results.
+- Show search terms, task IDs and actions, timer intervals and plan progress directly in tool cards.
+
+### Fixed
+
+- Highlight shell exit codes even when ACP reports the tool as completed, without changing its result or failing the whole turn.
+
 ## 0.7.1 - 2027-01-02
 
 Upstream base: pi-antigravity-bridge 0.1.16.
