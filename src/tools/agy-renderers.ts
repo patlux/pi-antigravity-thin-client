@@ -12,6 +12,7 @@ import {
 	type ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
 import { type Component, Text, truncateToWidth } from "@earendil-works/pi-tui";
+import { shellPreview } from "./shell-preview.ts";
 import { formatAgyModel } from "../ui/background-activity.ts";
 
 export const AGY_MIRROR_TOOL_NAMES = [
@@ -398,7 +399,8 @@ export function getMirrorToolRenderers(toolName: AgyMirrorToolName): ToolRendere
 
 			// 2. 终端执行工具：流式阶段滚动展示尾部输出，报错时高亮
 			if (toolName === "agy_bash") {
-				const bodyText = withoutTimestampHeader(rawText);
+				const preview = shellPreview(rawText);
+				const bodyText = withoutTimestampHeader(preview?.body ?? rawText);
 				if (!bodyText) {
 					if (options.isPartial) {
 						return new Text(theme.fg("muted", "Running..."), 0, 0);
@@ -431,20 +433,17 @@ export function getMirrorToolRenderers(toolName: AgyMirrorToolName): ToolRendere
 				const shownCount = options.expanded
 					? lines.length
 					: Math.min(lines.length, COLLAPSED_PREVIEW_LINES);
-				const colored = lines
-					.slice(0, shownCount)
-					.map((l) => theme.fg(context.isError ? "error" : "toolOutput", l));
-				return new Text(
-					appendExpandHint(
-						colored,
-						lines.length,
-						shownCount,
-						theme,
-						context.keyHint.bind(context),
-					),
-					0,
-					0,
-				);
+				const color = (line: string) => theme.fg(context.isError ? "error" : "toolOutput", line);
+				const head = Math.floor(shownCount / 2);
+				const colored = lines.length > shownCount
+					? [
+						...lines.slice(0, head).map(color),
+						theme.fg("muted", `… ${lines.length - shownCount} lines hidden · ${context.keyHint("app.tools.expand", "to expand")}`),
+						...lines.slice(head - shownCount).map(color),
+					]
+					: lines.map(color);
+				if (preview) colored.push(theme.fg("muted", `Output truncated by agy · /agy output ${preview.step}`));
+				return new Text(colored.join("\n"), 0, 0);
 			}
 
 			// 3. 文件读取与写入：按文件后缀启用原生语法高亮

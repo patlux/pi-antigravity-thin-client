@@ -194,6 +194,7 @@ describe("/agy command in the thin client", () => {
 			const offered = (await agy.getArgumentCompletions?.("")) ?? [];
 			const values = offered.map((item) => item.value);
 			assert.ok(values.includes("status"));
+			assert.ok(values.includes("output"));
 			assert.ok(values.includes("agent-mode"), "agy's own execution mode stays available");
 			assert.ok(!values.includes("mode"));
 			assert.ok(!values.includes("bridge"));

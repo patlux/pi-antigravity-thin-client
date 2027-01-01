@@ -54,6 +54,7 @@ import type { TurnCoordinator } from "../session/turn-coordinator.ts";
 import { createZeroUsage } from "../stream/event-mapper.ts";
 import { classifyAgyToolCall } from "../tools/agy-mirror-tools.ts";
 import { AGY_MIRROR_TOOL_NAMES } from "../tools/agy-renderers.ts";
+import { showShellOutput } from "./log-viewer.ts";
 import { updateAntigravityStatusBar } from "./status-bar.ts";
 import {
 	ANTIGRAVITY_COMMAND_DESCRIPTION,
@@ -123,6 +124,10 @@ export async function executeAntigravityCommand(
 
 	if (["agent-mode", "login", "logout", "sessions", "import"].includes(sub)) deps.recovery?.cancel();
 	switch (sub) {
+		case "output": {
+			const id = coordinator.getTelemetrySnapshot().agySessionId;
+			return showShellOutput(ctx, coordinator.config, id, tokens.length === 2 ? tokens[1] : undefined);
+		}
 		case "recover": {
 			deps.recovery?.command(ctx, rawArgs.trim().slice(sub.length).trim());
 			return;
@@ -169,7 +174,7 @@ export async function executeAntigravityCommand(
 		}
 		default: {
 			ctx.ui.notify(
-				`Unknown subcommand "${sub}". Available: status, agent-mode, refresh, recover, sessions, login, logout`,
+				`Unknown subcommand "${sub}". Available: status, agent-mode, refresh, recover, output, sessions, login, logout`,
 				"warning",
 			);
 		}

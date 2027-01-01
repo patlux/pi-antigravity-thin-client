@@ -96,6 +96,10 @@ There is no way to use anything but Antigravity's own tools: upstream's `/agy mo
 
 The screenshots show Pi with this package; a scripted stand-in plays Antigravity (see [Details](#details)).
 
+### Shell output
+
+Shell cards highlight exit codes separately from ACP completion. Long results show the beginning and the end. When Antigravity supplies a file preview, use the displayed `/agy output <step>` in the active conversation to inspect the local output. This terminal-only viewer reads at most the last 1 MiB, strips terminal controls and never adds the file to the chat. Use arrows, PgUp/PgDn, Home/End and Esc.
+
 ### Background tasks
 
 Antigravity moves long commands and `schedule` timers into background tasks. A widget above the editor lists each running task with its run time, the last line of its log or the timer countdown. The footer shows `agy ⏳ <count>`.

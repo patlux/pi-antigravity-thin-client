@@ -295,6 +295,25 @@ describe("mirror tool renderers and timestamp header stripping", () => {
 		assert.doesNotMatch(show("Command exited with code 1.", true), /exit 1/);
 	});
 
+	it("shows both ends of a truncated command and keeps the original response intact", () => {
+		const render = getMirrorToolRenderers("agy_bash").renderResult;
+		assert.ok(render);
+		const text = "The tool's output was truncated due to being too long. You can find the full output in a file at " +
+			"file:///dir/.system_generated/steps/42/output.txt.\n\nHere is a preview with the middle of the output truncated:\n" +
+			"Created At: now\nCommand exited with code 2.\n\nCommand output:\nfirst\n" + "middle\n".repeat(15) + "last";
+		for (const expanded of [false, true]) {
+			const result = { content: [{ type: "text" as const, text }], details: {} };
+			const body = render(result, { expanded, isPartial: false }, theme, makeRenderContext()).render(150).join("\n");
+			assert.match(body, /exit 2/);
+			assert.match(body, /first/);
+			assert.match(body, /last/);
+			assert.match(body, /\/agy output 42/);
+			assert.doesNotMatch(body, /file:|Created At:/);
+			assert.equal(body.includes("to expand"), !expanded);
+			assert.equal(result.content[0].text, text);
+		}
+	});
+
 	it("renders Running... for partial agy_bash results containing only timestamps, and empty output when completed", () => {
 		const renderResult = getMirrorToolRenderers("agy_bash").renderResult;
 		assert.ok(renderResult);
