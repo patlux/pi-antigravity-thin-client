@@ -2,6 +2,15 @@
 
 Fork releases of pi-antigravity-thin-client. Versions follow SemVer; entries come from the Markdown changesets in `.changeset/`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the release workflow. The upstream changelog of pi-antigravity-bridge is in [docs/upstream/CHANGELOG.md](docs/upstream/CHANGELOG.md).
 
+## 0.7.1 - 2027-01-02
+
+Upstream base: pi-antigravity-bridge 0.1.16.
+
+### Fixed
+
+- Forward PI_SESSION_ID, PI_SESSION_FILE (when persistent), and PI_PROVIDER into agy acp's environment so Antigravity's shell tool sees the active Pi session, strip inherited parent PI_* session variables, and replace the pooled agy acp process when Pi switches sessions (/new, /resume, /fork, or /agy sessions).
+- Allow 60 seconds to reopen conversations, show progress, and preserve the checkpoint after a failed resume. Only a new user message retries the connection.
+
 ## 0.7.0 - 2026-12-30
 
 Upstream base: pi-antigravity-bridge 0.1.16.
