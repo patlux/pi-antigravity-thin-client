@@ -1697,7 +1697,7 @@ describe("native swarm tools, update_steps classification, renderers, and bounde
 			{
 				args: { tool: "update_steps", title: "Update plan (1/3): Implement form support" },
 				expected:
-					"<toolTitle>**plan**</toolTitle> <accent>Update plan (1/3): Implement form support</accent>",
+					"<toolTitle>**plan**</toolTitle> <accent>1/3 · Implement form support</accent>",
 			},
 			{
 				args: { tool: "update_steps", title: "Run update_steps" },

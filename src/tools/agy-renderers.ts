@@ -12,6 +12,7 @@ import {
 	type ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
 import { type Component, Text, truncateToWidth } from "@earendil-works/pi-tui";
+import { singleLine } from "../background/format-helpers.ts";
 import { shellPreview } from "./shell-preview.ts";
 import { formatAgyModel } from "../ui/background-activity.ts";
 
@@ -276,11 +277,15 @@ export function getMirrorToolRenderers(toolName: AgyMirrorToolName): ToolRendere
 				}
 				default: {
 					const internalTool = typeof args?.tool === "string" ? args.tool : undefined;
-					if (internalTool === "schedule") {
-						return new Text(`${theme.fg("toolTitle", theme.bold("⏰ timer"))}${duration}`, 0, 0);
+					if (internalTool === "schedule" || internalTool === "manage_task") {
+						const label = internalTool === "schedule" ? "⏰ timer" : "task";
+						const summary = title && !/^run (schedule|manage_task)$/i.test(title) ? " " + theme.fg("accent", title) : "";
+						return new Text(theme.fg("toolTitle", theme.bold(label)) + summary + duration, 0, 0);
 					}
-					if (internalTool === "manage_task") {
-						return new Text(`${theme.fg("toolTitle", theme.bold("task"))} ${theme.fg("muted", "query or control a background task")}${duration}`, 0, 0);
+					if (internalTool && /^mcp_fff_(grep|multi_grep|find_files)$/.test(internalTool) && typeof args.query === "string" && args.query.trim()) {
+						const label = internalTool === "mcp_fff_find_files" ? "find" : "search";
+						const query = truncateToWidth(singleLine(args.query), 160);
+						return new Text(theme.fg("toolTitle", theme.bold(label)) + " " + theme.fg("accent", query) + duration, 0, 0);
 					}
 					if (internalTool && Object.hasOwn(SWARM_TOOL_DEFAULT_TITLES, internalTool)) {
 						const cleanTitle = title.trim();
@@ -298,7 +303,8 @@ export function getMirrorToolRenderers(toolName: AgyMirrorToolName): ToolRendere
 						const cleanTitle = title.trim();
 						const summary =
 							cleanTitle && !RAW_UPDATE_STEPS_TITLE_PATTERN.test(cleanTitle)
-								? cleanTitle
+								? cleanTitle.replace(/^Update plan \((\d+\/\d+)(?: done)?\)(?:: )?/, (_full, count: string) =>
+									cleanTitle.includes("): ") ? count + " · " : count + " done")
 								: "Update plan";
 						return new Text(
 							`${theme.fg("toolTitle", theme.bold("plan"))} ${theme.fg("accent", summary)}${duration}`,

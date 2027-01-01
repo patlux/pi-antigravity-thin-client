@@ -314,6 +314,25 @@ describe("mirror tool renderers and timestamp header stripping", () => {
 		}
 	});
 
+	it("labels FFF searches, task actions and timers from their display arguments", () => {
+		const render = getMirrorToolRenderers("agy_tool").renderCall;
+		assert.ok(render);
+		for (const [tool, rawInput, expected] of [
+			["mcp_fff_grep", { query: "resumeSession" }, "resumeSession"],
+			["mcp_fff_find_files", { query: "*.test.ts" }, "*.test.ts"],
+			["mcp_fff_multi_grep", { patterns: ["alpha", "beta"] }, "alpha | beta"],
+			["manage_task", { TaskId: "some-id/task-42", Action: "status" }, "Check task-42"],
+			["manage_task", { TaskId: "task-7", Action: "kill" }, "Cancel task-7"],
+			["schedule", { DurationSeconds: 300 }, "Wake up in 5m"],
+			["schedule", { CronExpression: "0 * * * *" }, "Cron: 0 * * * *"],
+		] as const) {
+			const call = classifyAgyToolCall({ kind: "other", title: "Run " + tool, rawInput });
+			assert.equal(call.mirrorToolName, "agy_tool");
+			const row = render(call.arguments, theme, makeRenderContext()).render(150).join("");
+			assert.ok(row.includes(expected), row);
+		}
+	});
+
 	it("renders Running... for partial agy_bash results containing only timestamps, and empty output when completed", () => {
 		const renderResult = getMirrorToolRenderers("agy_bash").renderResult;
 		assert.ok(renderResult);

@@ -22,6 +22,7 @@ import {
 	type AcpToolStatus,
 	isAntigravityUserInputRequest,
 } from "../acp/protocol.ts";
+import { formatDuration } from "../background/format-helpers.ts";
 import { MirrorToolParamsSchema } from "./agy-mirror-defs.ts";
 import {
 	AGY_MIRROR_TOOL_NAMES,
@@ -296,6 +297,25 @@ function identifySwarmToolCall(
 	};
 }
 
+function taskTitle(tool: string, raw: Record<string, unknown> | undefined): string | undefined {
+	if (!raw) return;
+	if (tool === "schedule") {
+		const seconds = pickFirstPositiveInt(raw, ["DurationSeconds", "durationSeconds"]);
+		if (seconds) return `Wake up in ${formatDuration(seconds)}`;
+		const cron = pickFirstString(raw, ["CronExpression", "cronExpression"]);
+		if (cron) return `Cron: ${toSingleLine(cron).slice(0, 60)}`;
+	}
+	if (tool === "manage_task") {
+		const id = pickFirstString(raw, ["TaskId", "taskId", "task_id"])?.match(/(?:^|\/)(task-\d+)$/)?.[1];
+		const action = pickFirstString(raw, ["Action", "action"])?.toLowerCase();
+		if (action === "list") return "List background tasks";
+		if (id && action === "kill") return `Cancel ${id}`;
+		if (id && action === "status") return `Check ${id}`;
+		if (id) return id;
+	}
+	return undefined;
+}
+
 function formatUpdateStepsTitle(rawObj: Record<string, unknown> | undefined): string {
 	const rawSteps = Array.isArray(rawObj?.steps) ? rawObj.steps : [];
 	const steps = rawSteps
@@ -461,7 +481,15 @@ export function classifyAgyToolCall(input: {
 	if (command) args.command = command;
 	if (query) args.query = query;
 	if (agentRole) args.agentRole = agentRole;
-	if (resolvedToolName) args.tool = resolvedToolName;
+	if (resolvedToolName) {
+		args.tool = resolvedToolName;
+		const summary = !isMcp && taskTitle(resolvedToolName, rawObj);
+		if (summary) args.title = summary;
+		if (resolvedToolName === "mcp_fff_multi_grep" && !query && Array.isArray(rawObj?.patterns)) {
+			const patterns = rawObj.patterns.slice(0, 10).filter((s): s is string => typeof s === "string");
+			if (patterns.length) args.query = boundHeadText(toSingleLine(patterns.join(" | ")), APPROVAL_TITLE_LIMIT);
+		}
+	}
 	if (resolvedToolName === "invoke_subagent") {
 		Object.assign(args, subagentSpawnArguments(rawObj));
 	}
