@@ -52,6 +52,8 @@ export const CLIENT_INFO_VERSION = readPackageVersion();
 export const INITIALIZE_TIMEOUT_MS = 90_000;
 const SAFE_SESSION_ID_RE = /^[\w-]+$/;
 
+export class AcpRequestTimeoutError extends Error {}
+
 export class AcpRpcError extends Error {
 	readonly code: number;
 	readonly data?: unknown;
@@ -651,7 +653,7 @@ export class AcpClientConnection {
 						this.orphanedSessionOpenRpcs.set(id, method);
 					}
 					entry.cleanupAbort?.();
-					reject(new Error(`ACP request ${method} timed out (${options.timeoutMs} ms)`));
+					reject(new AcpRequestTimeoutError(`ACP request ${method} timed out (${options.timeoutMs} ms)`));
 				}, options.timeoutMs);
 			}
 

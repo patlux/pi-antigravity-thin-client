@@ -193,6 +193,13 @@ rl.on("line", async (line) => {
   }
 
   if (msg.method === "session/resume") {
+    const fault = path.join(mockRootDir, "fail-first-resume");
+    if (fs.existsSync(fault)) {
+      fs.unlinkSync(fault);
+      if (fs.existsSync(path.join(mockRootDir, "stall"))) return;
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "private upstream details" } });
+      return;
+    }
     const resumeSid = msg.params?.sessionId || "resumed-session";
     if (seedTemplateDbOnNew && !isModeA) {
       const dbPath = path.join(mockRootDir, ".gemini", "antigravity-cli", "conversations", resumeSid + ".db");
@@ -4427,6 +4434,7 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 		label: string,
 		afterQuit: (db: DatabaseSync) => void,
 		replaceAnchors?: (entries: AnchorEntry[], messages: readonly [UserMessage, AssistantMessage]) => void,
+		fault?: "stall" | "reject",
 	): Promise<{
 		first: Awaited<ReturnType<ReturnType<TurnCoordinator["streamSimple"]>["result"]>>;
 		next: Awaited<ReturnType<ReturnType<TurnCoordinator["streamSimple"]>["result"]>>;
@@ -4445,7 +4453,7 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 			const pi = createStubPiApi();
 			pi.appendEntry = (customType, data) => entries.push({ type: "custom", customType, data });
 			const broker = new AgyTurnMirrorBroker();
-			const coordinator = new TurnCoordinator(pi, new AcpProcessManager(), broker, config);
+			const coordinator = new TurnCoordinator(pi, new AcpProcessManager(), broker, config, fault ? 300 : undefined);
 			coordinator.setActiveContext(interactiveContext(root, {
 				sessionManager: { getSessionId: () => piSessionId, getBranch: () => entries },
 			}));
@@ -4482,6 +4490,10 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 			replaceAnchors?.(entries, [firstUser, first]);
 			fs.rmSync(callsLog, { force: true });
 
+			if (fault) {
+				fs.writeFileSync(path.join(root, "fail-first-resume"), "");
+				if (fault === "stall") fs.writeFileSync(path.join(root, "stall"), "");
+			}
 			const secondProcess = start();
 			const sent: unknown[] = [];
 			try {
@@ -4492,6 +4504,23 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 				const methodsAfterRestart = fs.existsSync(callsLog)
 					? fs.readFileSync(callsLog, "utf8").trim().split("\n").filter(Boolean).map(methodOf)
 					: [];
+				if (fault) {
+					assert.equal(next.stopReason, "error");
+					assert.match(next.errorMessage ?? "", fault === "stall" ? /did not reopen/ : /could not reopen/);
+					assert.doesNotMatch(next.errorMessage ?? "", /private|replay|\/new/);
+					assert.equal(isRetryableAssistantError(next), false);
+					assert.equal(sent.length, 0);
+					assert.ok(methodsAfterRestart.includes("session/resume"));
+					assert.ok(!methodsAfterRestart.includes("session/new"));
+					assert.ok(!methodsAfterRestart.includes("session/prompt"));
+					const retry: UserMessage = { role: "user", content: "FOLLOWUP_MSG:only this", timestamp: 3 };
+					const answer = await secondProcess.coordinator.streamSimple(TEST_MODEL, normalizeContext({
+						messages: [firstUser, first, nextUser, next, retry], tools: secondProcess.tools,
+					}), { sessionId: piSessionId, onPayload: (payload) => { sent.push(payload); } }).result();
+					assert.equal(answer.stopReason, "stop", answer.errorMessage);
+					assert.equal(answer.responseId, first.responseId);
+					assert.deepEqual(sent.map(promptOf), [[{ type: "text", text: retry.content }]]);
+				}
 				return { first, next, sent, methodsAfterRestart };
 			} finally {
 				await secondProcess.coordinator.dispose();
@@ -4499,6 +4528,12 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
+	}
+
+	for (const fault of ["reject", "stall"] as const) {
+		it(`reports a resume ${fault} without losing the anchor or sending the failed prompt`, async () => {
+			await resumeAfterRestart(fault, () => {}, undefined, fault);
+		});
 	}
 
 	it("reattaches with session/resume and sends only the typed prompt", async () => {

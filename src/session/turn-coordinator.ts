@@ -19,7 +19,7 @@ import {
 	type UserMessage,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { BRIDGE_AGENT_NAME, type AcpClientConnection, type AcpProcessManager } from "../acp/process-manager.ts";
+import { AcpRequestTimeoutError, BRIDGE_AGENT_NAME, type AcpClientConnection, type AcpProcessManager } from "../acp/process-manager.ts";
 import { AcpUpdateTrace } from "../acp/update-trace.ts";
 import {
 	AUXILIARY_REFUSED,
@@ -485,6 +485,7 @@ export class TurnCoordinator {
 	private steerYieldQuietMs = DEFAULT_STEER_YIELD_QUIET_MS;
 	private readonly pendingSteerInputs = new Map<string, () => boolean>();
 	private activeDialogDepth = 0;
+	private readonly resumeTimeoutMs: number;
 	/** Fork (idle-release.ts): `streamSimple` calls that have not finished yet. */
 	private activeStreamSteps = 0;
 
@@ -493,8 +494,10 @@ export class TurnCoordinator {
 		processManager: AcpProcessManager,
 		mirrorBroker: AgyTurnMirrorBroker,
 		initialConfig: BridgeConfig,
+		resumeTimeoutMs = 60_000,
 	) {
 		this.pi = pi;
+		this.resumeTimeoutMs = resumeTimeoutMs;
 		this.processManager = processManager;
 		this.mirrorBroker = mirrorBroker;
 		this.currentConfig = enforceThinClientPolicy(initialConfig);
@@ -3072,6 +3075,12 @@ export class TurnCoordinator {
 					!params.signal?.aborted &&
 					(!pendingPlan || pendingPlan.preloadedTurns.length === 0)
 				) {
+					const ui = this.activeContext?.hasUI ? this.activeContext.ui : undefined;
+					const started = Date.now();
+					const progress = ui && setInterval(() => {
+						ui.setStatus("agy-resume", `agy · reopening conversation · ${Math.floor((Date.now() - started) / 1000)}s`);
+					}, 1000);
+					progress?.unref();
 					try {
 						sessionInfo = await conn.request<AcpSessionResumeResult>(
 							"session/resume",
@@ -3081,17 +3090,26 @@ export class TurnCoordinator {
 								mcpServers,
 								additionalDirectories: addDirs,
 							},
-							{ timeoutMs: 20_000, signal: params.signal },
+							{ timeoutMs: this.resumeTimeoutMs, signal: params.signal },
 						);
 						initialPromptBlocks = pendingPlan ? pendingPlan.finalPromptBlocks : pendingBlocks;
 						priorHistoryRestored = true;
 						syncedProjectionDigest = anchorMatch.anchor.projectionDigest ?? "";
 						syncedProjectedCount = anchorMatch.anchor.projectedCount ?? 0;
 					} catch (error) {
-						sessionInfo = undefined;
-						if (params.signal?.aborted) {
-							throw error;
+						// A late resume response can otherwise close a subsequent retry on this launcher.
+						const expired = error instanceof AcpRequestTimeoutError;
+						if ((expired || params.signal?.aborted) && !this.auxUpdateListeners.size &&
+							![...this.ledgers.values()].some((ledger) => ledger.conn === conn)) {
+							await this.processManager.evict(conn);
 						}
+						if (params.signal?.aborted) throw error;
+						// Do not enter the fresh replay path, expose upstream text or trigger Pi retries.
+						const reason = expired ? "did not reopen the conversation in time" : "could not reopen the conversation";
+						throw new Error(`Antigravity ${reason}. Your prompt was not sent. Send a new message to try again.`);
+					} finally {
+						clearInterval(progress);
+						ui?.setStatus("agy-resume", undefined);
 					}
 				}
 			}
