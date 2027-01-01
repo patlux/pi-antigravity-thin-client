@@ -95,6 +95,7 @@ export interface AcpProcessProfile {
 }
 
 export interface AcpServerHandlers {
+	onUnexpectedClose?: (sessionId: string) => void;
 	onSessionUpdate?: (notification: AcpSessionUpdateNotification) => void;
 	onRequestPermission?: (
 		params: AcpRequestPermissionParams,
@@ -471,6 +472,7 @@ export class AcpClientConnection {
 	private readonly stderrTail: string[] = [];
 	private nextRpcId = 1;
 	private closed = false;
+	private disposing = false;
 	private initPromise?: Promise<AcpInitializeResult>;
 	private initResult?: AcpInitializeResult;
 	private handlers: AcpServerHandlers;
@@ -554,6 +556,8 @@ export class AcpClientConnection {
 		});
 		this.proc.on("close", (code, signal) => {
 			this.closed = true;
+			const owner = this.profile.piSessionEnv?.sessionId;
+			if (!this.disposing && owner) this.handlers.onUnexpectedClose?.(owner);
 			const tail = this.stderrTail.length > 0 ? `: ${this.stderrTail.slice(-3).join(" | ")}` : "";
 			this.failAllPending(
 				new Error(`Antigravity ACP process exited (code=${code ?? "null"}, signal=${signal ?? "null"})${tail}`),
@@ -705,6 +709,7 @@ export class AcpClientConnection {
 		if (this.closed) {
 			return;
 		}
+		this.disposing = true;
 		const sessions = Array.from(this.activeSessions);
 		this.activeSessions.clear();
 

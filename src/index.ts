@@ -497,6 +497,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 				coordinator: rt.coordinator,
 				onRefreshProviderModels: refreshAndReRegisterModels,
 				recovery: rt.recovery,
+				background: rt.background,
 				onLogout: () => {
 					rt.background.stop();
 				},

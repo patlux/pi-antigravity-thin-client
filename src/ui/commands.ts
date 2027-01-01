@@ -22,6 +22,9 @@ import {
 	resolveAgyBinary,
 } from "../acp/binary-resolver.ts";
 import { type AcpProcessManager, AcpRpcError } from "../acp/process-manager.ts";
+import type { BackgroundActivityController } from "../background/background-controller.ts";
+import { formatDuration } from "../background/format-helpers.ts";
+import { formatAgyModel } from "./background-activity.ts";
 import type { NetworkRecovery } from "../background/network-recovery.ts";
 import type {
 	AcpSessionListResult,
@@ -66,7 +69,8 @@ import {
 export { THIN_CLIENT_FIXED_MODE, ToolActivationController };
 
 export interface CommandDependencies {
-	recovery?: Pick<NetworkRecovery, "command" | "cancel">;
+	recovery?: Pick<NetworkRecovery, "command" | "cancel" | "status">;
+	background?: Pick<BackgroundActivityController, "currentActivity">;
 	pi: ExtensionAPI;
 	processManager: AcpProcessManager;
 	coordinator: TurnCoordinator;
@@ -132,8 +136,16 @@ export async function executeAntigravityCommand(
 			deps.recovery?.command(ctx, rawArgs.trim().slice(sub.length).trim());
 			return;
 		}
+		case "diagnostics": {
+			const { events } = coordinator.getRunStatus();
+			const lines = [checkpointStatus(ctx, coordinator.getTelemetrySnapshot().agySessionId),
+				...(events.length ? events : ["No local ACP events recorded yet."])];
+			if (ctx.hasUI) await ctx.ui.select("Local Antigravity diagnostics · newest first", lines);
+			else ctx.ui.notify(lines.join("\n"), "info");
+			return;
+		}
 		case "status": {
-			await handleStatusSubcommand(ctx, coordinator);
+			await handleStatusSubcommand(ctx, deps);
 			return;
 		}
 		case "mode":
@@ -174,7 +186,7 @@ export async function executeAntigravityCommand(
 		}
 		default: {
 			ctx.ui.notify(
-				`Unknown subcommand "${sub}". Available: status, agent-mode, refresh, recover, output, sessions, login, logout`,
+				`Unknown subcommand "${sub}". Available: status, diagnostics, agent-mode, refresh, recover, output, sessions, login, logout`,
 				"warning",
 			);
 		}
@@ -191,12 +203,34 @@ export function registerAntigravityCommands(deps: CommandDependencies): void {
 	});
 }
 
+function checkpointStatus(ctx: ExtensionContext, id: string | undefined): string {
+	const entries = ctx.sessionManager?.getBranch?.() ?? [];
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry.type !== "custom" || entry.customType !== AGY_SESSION_ANCHOR_CUSTOM_TYPE) continue;
+		const data: unknown = entry.data;
+		if (!data || typeof data !== "object" || !("agySessionId" in data) || (id && data.agySessionId !== id)) continue;
+		if (!("dbCheckpoint" in data) || !data.dbCheckpoint) return "Checkpoint: anchor only, not verified";
+		const at = new Date(entry.timestamp);
+		return "Checkpoint: recorded" + (Number.isFinite(at.getTime()) ? " · " + at.toLocaleString() : "");
+	}
+	return "Checkpoint: none on this branch";
+}
+
 async function handleStatusSubcommand(
 	ctx: ExtensionCommandContext,
-	coordinator: TurnCoordinator,
+	{ coordinator, background, recovery }: CommandDependencies,
 ): Promise<void> {
 	const cfg = coordinator.config;
 	const telemetry = coordinator.getTelemetrySnapshot();
+	const { connected, turn, model, lastError } = coordinator.getRunStatus();
+	const activity = background?.currentActivity(ctx, telemetry.agySessionId);
+	const backgroundSummary = activity ? [
+		`${activity.tasks.filter((t) => !t.finished).length} tasks`,
+		`${activity.subagents?.filter((s) => s.state === "working").length ?? 0} subagents`,
+		`${activity.swarmMembers?.filter((s) => s.state === "working").length ?? 0} workers`,
+	].join(" · ") : "not monitored";
+	const now = Date.now();
 	const binOptions = { configuredBin: cfg.agyBin, geminiDir: cfg.geminiDir };
 	const bin = resolveAgyBinary(binOptions);
 	const ver = bin ? probeAgyVersion(bin) : undefined;
@@ -211,7 +245,17 @@ async function handleStatusSubcommand(
 		`Subscription: ${telemetry.tier ? `${telemetry.tier.name}` : "known after the first connection"}`,
 		"Thin client: Antigravity's own tools; Pi MCP, skills and AGENTS.md are never passed on",
 		`agy execution mode: ${cfg.agyExecutionMode ?? "from agy settings"}`,
-		`Active session: ${telemetry.agySessionId ?? "none (created with the next prompt)"}`,
+		`Active session: ${telemetry.agySessionId ?? "none attached"}`,
+		`Connection: ${connected ? "connected" : "not connected"}`,
+		`Model: ${formatAgyModel(turn ? model : ctx.model?.id) ?? "unknown"}`,
+		...(turn ? [
+			`Current turn: ${formatDuration((now - turn.started) / 1000)} · ${turn.calls} tools · ${turn.completed} completed`,
+			`Last activity: ${formatDuration((now - turn.lastAt) / 1000)} ago`,
+		] : ["Current turn: none"]),
+		`Background: ${backgroundSummary}`,
+		checkpointStatus(ctx, telemetry.agySessionId),
+		`Recovery: ${recovery?.status ?? "not queued"}`,
+		`Last error: ${lastError ?? "none recorded"}`,
 		...findBridgeConfigFileProblems({ cwd: ctx.cwd, isProjectTrusted: ctx.isProjectTrusted() }).map(
 			(problem) => `Note: ${describeBridgeConfigFileProblem(problem)}`,
 		),
@@ -219,7 +263,7 @@ async function handleStatusSubcommand(
 
 	if (typeof telemetry.usedTokens === "number") {
 		const winText = telemetry.windowSize ? ` / ${telemetry.windowSize.toLocaleString()}` : "";
-		lines.push(`Context used in agy: ${telemetry.usedTokens.toLocaleString()}${winText} tokens`);
+		lines.push(`Context used in agy: ${telemetry.usedTokens.toLocaleString()}${winText} tokens${telemetry.windowSize ? ` · ${Math.round(100 * telemetry.usedTokens / telemetry.windowSize)}%` : ""}`);
 	}
 
 	if (ctx.hasUI) {

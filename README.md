@@ -86,7 +86,9 @@ Reopening a saved conversation can take up to 60 seconds. If the ACP request fai
 
 Continuing works only from the latest message. If the Antigravity conversation got further prompts after the point Pi shows (from a later message on another branch after `/tree`, a forked Pi session or another client), the package refuses the prompt: Antigravity cannot go back without rewriting its history. If the conversation is gone, it refuses too, because the only way out would be to replay Pi's history.
 
-`/agy status` shows the backend state; `/agy login` and `/agy logout` manage the Antigravity sign-in. `/agy agent-mode` switches Antigravity's own execution mode (`default`, `accept-edits`, `plan`, `auto`).
+`/agy status` shows the connection, current turn, background counts, checkpoint and recovery state. `/agy diagnostics` lists the last 32 local technical events for this session, including new/resume timings, timeouts, disconnects and refusal categories. Events stay in memory and exclude prompts, tool contents, server messages and credentials. A recorded checkpoint is not a guarantee that resume will succeed.
+
+`/agy login` and `/agy logout` manage the Antigravity sign-in. `/agy agent-mode` switches Antigravity's own execution mode (`default`, `accept-edits`, `plan`, `auto`).
 
 Settings live in `antigravity.json` in Pi's agent directory (and in `.pi/antigravity.json` of a trusted project). When such a file is not valid JSON, its settings are ignored and the defaults apply: Pi warns at session start, `/agy status` names the file, and `/agy agent-mode` changes the mode for the session without overwriting the file.
 

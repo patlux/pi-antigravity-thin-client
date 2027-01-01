@@ -4474,6 +4474,7 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 				}), { sessionId: piSessionId }).result();
 				assert.equal(first.stopReason, "stop");
 				assert.ok(first.responseId, "agy session id");
+				assert.match(firstProcess.coordinator.getRunStatus().events.join(""), /session\/new · ok · \d+ ms/);
 				// agy persists the prompt and its answer; a command is still running in the background.
 				const db = openConversation(first.responseId ?? "");
 				try {
@@ -4508,6 +4509,9 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 					assert.equal(next.stopReason, "error");
 					assert.match(next.errorMessage ?? "", fault === "stall" ? /did not reopen/ : /could not reopen/);
 					assert.doesNotMatch(next.errorMessage ?? "", /private|replay|\/new/);
+					const diagnostics = secondProcess.coordinator.getRunStatus().events.join("");
+					assert.match(diagnostics, fault === "stall" ? /session\/resume · timeout/ : /session\/resume · RPC error/);
+					assert.doesNotMatch(diagnostics, /private|question|FOLLOWUP|thin-/);
 					assert.equal(isRetryableAssistantError(next), false);
 					assert.equal(sent.length, 0);
 					assert.ok(methodsAfterRestart.includes("session/resume"));

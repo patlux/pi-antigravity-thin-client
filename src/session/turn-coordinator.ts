@@ -20,12 +20,14 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { AcpRequestTimeoutError, BRIDGE_AGENT_NAME, type AcpClientConnection, type AcpProcessManager } from "../acp/process-manager.ts";
+import { SessionDiagnostics } from "./diagnostics.ts";
 import { TurnProgress } from "../ui/turn-progress.ts";
 import { AcpUpdateTrace } from "../acp/update-trace.ts";
 import {
 	AUXILIARY_REFUSED,
 	enforceThinClientPolicy,
 	NO_NEW_PROMPT_REFUSED,
+	REPLAY_REFUSED,
 	RESUME_DIVERGED_REFUSED,
 	ThinClientPolicyError,
 	trailingUserMessages,
@@ -480,6 +482,7 @@ export class TurnCoordinator {
 	/** Local `session/update` trace, enabled with `PI_AGY_TRACE`. */
 	readonly updateTrace = new AcpUpdateTrace();
 	readonly progress = new TurnProgress();
+	readonly diagnostics = new SessionDiagnostics();
 	private outOfTurnListener?: (agySessionId: string, update: AcpSessionUpdatePayload) => void;
 	private turnBlockingWorkChecker?: (agySessionId: string) => boolean | undefined;
 	private turnEndedListener?: (agySessionId: string) => void;
@@ -506,6 +509,7 @@ export class TurnCoordinator {
 		this.httpMcpBridge = new LocalHttpMcpBridge(initialConfig.mcpHoldLimitMs);
 
 		this.processManager.setHandlers({
+			onUnexpectedClose: (session) => this.diagnostics.record(session, "connection", "disconnected"),
 			onSessionUpdate: (notification) => this.handleSessionUpdate(notification),
 			onRequestPermission: (params) => this.handlePermissionRequest(params),
 			onElicitationCreate: (params) => this.handleElicitationRequest(params),
@@ -539,6 +543,18 @@ export class TurnCoordinator {
 		if (tier) {
 			this.latestTier = tier;
 		}
+	}
+
+	getRunStatus() {
+		const key = this.resolveCurrentPiSessionKey();
+		const ledger = this.ledgers.get(key);
+		return {
+			connected: Boolean(ledger?.conn.isAlive),
+			turn: this.progress.snapshot(key),
+			model: ledger?.lastSelectedModelId,
+			lastError: this.diagnostics.lastError(key),
+			events: this.diagnostics.lines(key),
+		};
 	}
 
 	getTelemetrySnapshot(piSessionId?: string): RuntimeTelemetrySnapshot {
@@ -1174,12 +1190,16 @@ export class TurnCoordinator {
 		};
 		signal?.addEventListener("abort", onImmediateAbort, { once: true });
 
+		const diagnosticSession = this.resolveCurrentPiSessionKey(options?.sessionId);
 		this.activeStreamSteps++;
 		void this.runStreamStep(writer, model, context, options)
 			.catch((error) => {
 				if (!writer.isTerminated) {
 					const isAborted = Boolean(signal?.aborted);
 					const msg = error instanceof Error ? error.message : String(error);
+					if (error instanceof ThinClientPolicyError && msg === REPLAY_REFUSED) {
+						this.diagnostics.record(diagnosticSession, "history", "replay refused");
+					}
 					writer.fail(isAborted ? "aborted" : "error", msg);
 				}
 			})
@@ -2974,6 +2994,7 @@ export class TurnCoordinator {
 					requiredAgent,
 				);
 				if (!metadataValid) {
+					this.diagnostics.record(params.piSessionKey, "history", "missing metadata");
 					anchorMatch = { kind: "none" };
 				}
 			}
@@ -2988,6 +3009,9 @@ export class TurnCoordinator {
 			let syncedProjectionDigest = priorProjection.projectionDigest;
 			let syncedProjectedCount = priorProjection.archivedCount;
 
+			if (anchorMatch.kind === "exact" && !conn.capabilities?.sessionCapabilities?.resume) {
+				this.diagnostics.record(params.piSessionKey, "history", "resume unsupported");
+			}
 			if (anchorMatch.kind === "exact" && conn.capabilities?.sessionCapabilities?.resume) {
 				const { anchor } = anchorMatch;
 				const saved = anchor.dbCheckpoint;
@@ -3003,15 +3027,17 @@ export class TurnCoordinator {
 						current,
 					);
 					if (since === "lost") {
+						this.diagnostics.record(params.piSessionKey, "history", "checkpoint lost");
 						anchorMatch = { kind: "none" };
 					} else if (since === "prompted") {
 						if (!this.currentConfig.enableSqliteFork) {
+							this.diagnostics.record(params.piSessionKey, "history", "later user prompts");
 							throw new ThinClientPolicyError(RESUME_DIVERGED_REFUSED);
 						}
 						anchorMatch = { kind: "forkable", anchor };
 					}
 				} else if (!anchor.importedRaw || (await readCurrentMaxSqliteStepIdx(this.currentConfig, anchor.agySessionId)) < 0) {
-					// 无检查点的旧桥接锚点无法校验轨迹位置。原生导入仍读取非空源会话。
+					this.diagnostics.record(params.piSessionKey, "history", "no verifiable checkpoint");
 					anchorMatch = { kind: "none" };
 				}
 			}
@@ -3094,15 +3120,15 @@ export class TurnCoordinator {
 					}, 1000);
 					progress?.unref();
 					try {
-						sessionInfo = await conn.request<AcpSessionResumeResult>(
-							"session/resume",
-							{
-								sessionId: anchorMatch.anchor.agySessionId,
+						const sessionId = anchorMatch.anchor.agySessionId;
+						sessionInfo = await this.diagnostics.measure(params.piSessionKey, "session/resume", params.signal,
+							() => conn.request<AcpSessionResumeResult>("session/resume", {
+								sessionId,
 								cwd: params.cwd,
 								mcpServers,
 								additionalDirectories: addDirs,
 							},
-							{ timeoutMs: this.resumeTimeoutMs, signal: params.signal },
+							{ timeoutMs: this.resumeTimeoutMs, signal: params.signal }),
 						);
 						initialPromptBlocks = pendingPlan ? pendingPlan.finalPromptBlocks : pendingBlocks;
 						priorHistoryRestored = true;
@@ -3238,10 +3264,10 @@ export class TurnCoordinator {
 				}
 
 				if (!sessionInfo || !initialPromptBlocks) {
-					const openSession = () => conn.request<AcpSessionNewResult>(
-						"session/new",
-						{ cwd: params.cwd, mcpServers, additionalDirectories: addDirs },
-						{ timeoutMs: 25_000, signal: params.signal },
+					const openSession = () => this.diagnostics.measure(params.piSessionKey, "session/new", params.signal,
+						() => conn.request<AcpSessionNewResult>("session/new",
+							{ cwd: params.cwd, mcpServers, additionalDirectories: addDirs },
+							{ timeoutMs: 25_000, signal: params.signal }),
 					);
 					sessionInfo = await openSession();
 					if (!params.signal?.aborted && await hasIncompleteSqliteConversationSchema(this.currentConfig, sessionInfo.sessionId)) {
@@ -3822,6 +3848,7 @@ export class TurnCoordinator {
 				item = await this.shiftPumpItemWithWatchdog(ledger, pump, signal);
 			} catch (error) {
 				if (error instanceof PromptInactivityTimeoutError && !signal?.aborted) {
+					this.diagnostics.record(ledger.piSessionKey, "session/prompt", "inactivity timeout");
 					const turnOutcome =
 						inspectAntigravityTurnOutcome({
 							config: this.currentConfig,
@@ -4094,6 +4121,7 @@ export class TurnCoordinator {
 					});
 					ledger.announcedMirrorCallIds.clear();
 					this.finishActivePump(ledger);
+					this.diagnostics.record(ledger.piSessionKey, "session/prompt", "refused");
 					writer.fail("error", refusalOutcome?.message ?? `${QUOTA_EXCEEDED_ERROR}.`);
 					return;
 				}
@@ -4102,6 +4130,7 @@ export class TurnCoordinator {
 					await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, { status: 403 });
 					ledger.announcedMirrorCallIds.clear();
 					this.finishActivePump(ledger);
+					this.diagnostics.record(ledger.piSessionKey, "session/prompt", "permission declined");
 					writer.fail("error", pump.permissionDeclined);
 					return;
 				}
@@ -4121,6 +4150,7 @@ export class TurnCoordinator {
 								)
 							: undefined);
 					if (turnOutcome) {
+						this.diagnostics.record(ledger.piSessionKey, "session/prompt", turnOutcome.networkHost ? "network failure" : "backend error");
 						await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, {
 							status: turnOutcome.httpStatus,
 						});
@@ -4194,6 +4224,7 @@ export class TurnCoordinator {
 						status: statusMatch ? Number(statusMatch[1]) : 500,
 					});
 				}
+				if (!signal?.aborted) this.diagnostics.record(ledger.piSessionKey, "session/prompt", this.diagnostics.category(item.error));
 				this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "ACP prompt error");
 				ledger.announcedMirrorCallIds.clear();
 				this.finishActivePump(ledger);

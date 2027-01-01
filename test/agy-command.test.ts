@@ -194,6 +194,7 @@ describe("/agy command in the thin client", () => {
 			const offered = (await agy.getArgumentCompletions?.("")) ?? [];
 			const values = offered.map((item) => item.value);
 			assert.ok(values.includes("status"));
+			assert.ok(values.includes("diagnostics"));
 			assert.ok(values.includes("output"));
 			assert.ok(values.includes("agent-mode"), "agy's own execution mode stays available");
 			assert.ok(!values.includes("mode"));
@@ -213,6 +214,18 @@ describe("/agy command in the thin client", () => {
 			});
 		});
 	}
+
+	it("keeps diagnostics content-free and reports an idle session without inventing a checkpoint", async () => {
+		await withAgyCommand(async (run, _agy, recorder) => {
+			await run("diagnostics");
+			assert.deepEqual(recorder.selects[0].items, ["Checkpoint: none on this branch", "No local ACP events recorded yet."]);
+			await run("status");
+			const rows = recorder.selects[1].items;
+			for (const row of ["Current turn: none", "Connection: not connected", "Recovery: not queued", "Last error: none recorded"]) {
+				assert.ok(rows.includes(row), row);
+			}
+		});
+	});
 
 	it("/agy login reports refresh failures via ui.notify instead of throwing", async () => {
 		await withAgyCommand(

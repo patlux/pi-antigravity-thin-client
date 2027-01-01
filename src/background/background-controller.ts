@@ -180,6 +180,14 @@ export class BackgroundActivityController {
 		watcher.start();
 	}
 
+	currentActivity(ctx: ExtensionContext, id: string | undefined): ActivitySnapshot | undefined {
+		if (!id) return;
+		this.sync(ctx);
+		if (this.watcher?.agySessionId !== id) return;
+		this.watcher.poll();
+		return this.snapshot?.agySessionId === id ? this.snapshot : undefined;
+	}
+
 	/** Text for a mirror tool card that agy finished without output. */
 	emptyResultNote(context: EmptyResultContext): string | undefined {
 		this.sync();

@@ -48,6 +48,11 @@ export class NetworkRecovery {
 		this.coordinator = coordinator;
 	}
 
+	get status(): string {
+		if (this.followUp) return this.watch ? "queued, waiting for connectivity" : "queued";
+		return this.watch ? "checking connectivity, no message queued" : "not queued";
+	}
+
 	command(ctx: ExtensionContext, text: string): void {
 		if (text === "--cancel") {
 			this.cancel();
