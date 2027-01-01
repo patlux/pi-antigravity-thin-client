@@ -15,7 +15,7 @@ import {
 	toAutonomousEntryData,
 } from "../ui/background-activity.ts";
 import { type ActivitySnapshot, AgyActivityWatcher } from "./activity-watcher.ts";
-import { type AutonomousTurn, formatDuration, singleLine } from "./agy-activity.ts";
+import { type AutonomousTurn, type BackgroundTask, formatDuration, singleLine } from "./agy-activity.ts";
 
 const USAGE_FOLLOWUP_POLL_MS = 150;
 
@@ -186,6 +186,19 @@ export class BackgroundActivityController {
 		if (this.watcher?.agySessionId !== id) return;
 		this.watcher.poll();
 		return this.snapshot?.agySessionId === id ? this.snapshot : undefined;
+	}
+
+	/** The widget hides results after eight seconds; keep the latest twenty selectable. */
+	taskHistory(ctx: ExtensionContext, id: string): BackgroundTask[] {
+		this.sync(ctx);
+		if (this.watcher?.agySessionId !== id) return [];
+		const alive = this.coordinator.isAgySessionAlive(id);
+		const tasks = this.watcher.refresh().tasks;
+		const active = tasks.filter((task) => alive && !task.finished);
+		const recent = tasks.filter((task) => task.finished)
+			.sort((a, b) => (b.finished?.atMs ?? 0) - (a.finished?.atMs ?? 0) || b.stepIndex - a.stepIndex)
+			.slice(0, 20);
+		return [...active, ...recent];
 	}
 
 	/** Text for a mirror tool card that agy finished without output. */

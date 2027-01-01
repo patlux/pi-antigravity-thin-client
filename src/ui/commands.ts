@@ -57,6 +57,7 @@ import type { TurnCoordinator } from "../session/turn-coordinator.ts";
 import { createZeroUsage } from "../stream/event-mapper.ts";
 import { classifyAgyToolCall } from "../tools/agy-mirror-tools.ts";
 import { AGY_MIRROR_TOOL_NAMES } from "../tools/agy-renderers.ts";
+import { showTasks } from "./tasks.ts";
 import { showShellOutput } from "./log-viewer.ts";
 import { updateAntigravityStatusBar } from "./status-bar.ts";
 import {
@@ -70,7 +71,7 @@ export { THIN_CLIENT_FIXED_MODE, ToolActivationController };
 
 export interface CommandDependencies {
 	recovery?: Pick<NetworkRecovery, "command" | "cancel" | "status">;
-	background?: Pick<BackgroundActivityController, "currentActivity">;
+	background?: Pick<BackgroundActivityController, "currentActivity" | "taskHistory">;
 	pi: ExtensionAPI;
 	processManager: AcpProcessManager;
 	coordinator: TurnCoordinator;
@@ -128,6 +129,11 @@ export async function executeAntigravityCommand(
 
 	if (["agent-mode", "login", "logout", "sessions", "import"].includes(sub)) deps.recovery?.cancel();
 	switch (sub) {
+		case "tasks": {
+			const id = coordinator.getTelemetrySnapshot().agySessionId;
+			const tasks = id && ctx.hasUI && ctx.mode === "tui" ? deps.background?.taskHistory(ctx, id) : undefined;
+			return showTasks(ctx, coordinator, id, tasks ?? []);
+		}
 		case "output": {
 			const id = coordinator.getTelemetrySnapshot().agySessionId;
 			return showShellOutput(ctx, coordinator.config, id, tokens.length === 2 ? tokens[1] : undefined);
@@ -186,7 +192,7 @@ export async function executeAntigravityCommand(
 		}
 		default: {
 			ctx.ui.notify(
-				`Unknown subcommand "${sub}". Available: status, diagnostics, agent-mode, refresh, recover, output, sessions, login, logout`,
+				`Unknown subcommand "${sub}". Available: status, diagnostics, tasks, agent-mode, refresh, recover, output, sessions, login, logout`,
 				"warning",
 			);
 		}

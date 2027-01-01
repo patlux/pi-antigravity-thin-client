@@ -196,6 +196,7 @@ describe("/agy command in the thin client", () => {
 			assert.ok(values.includes("status"));
 			assert.ok(values.includes("diagnostics"));
 			assert.ok(values.includes("output"));
+			assert.ok(values.includes("tasks"));
 			assert.ok(values.includes("agent-mode"), "agy's own execution mode stays available");
 			assert.ok(!values.includes("mode"));
 			assert.ok(!values.includes("bridge"));
@@ -217,6 +218,8 @@ describe("/agy command in the thin client", () => {
 
 	it("keeps diagnostics content-free and reports an idle session without inventing a checkpoint", async () => {
 		await withAgyCommand(async (run, _agy, recorder) => {
+			await run("tasks");
+			assert.match(recorder.notes[0].message, /No background tasks/);
 			await run("diagnostics");
 			assert.deepEqual(recorder.selects[0].items, ["Checkpoint: none on this branch", "No local ACP events recorded yet."]);
 			await run("status");

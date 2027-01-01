@@ -30,6 +30,12 @@ it("opens only regular output files in the right conversation and strips termina
 		assert.equal(readConversationLog(config, "..", ref), undefined);
 		assert.equal(readConversationLog(config, "one", { step: "42", url: pathToFileURL(root).href }), undefined);
 		assert.equal(readConversationLog(config, "one", { task: "../42" }), undefined);
+		const tasks = path.resolve(dir, "../../tasks");
+		fs.mkdirSync(tasks);
+		fs.writeFileSync(path.join(tasks, "task-7.log"), "prefix" + "x".repeat(1024 * 1024) + "end");
+		const tail = readConversationLog(config, "one", { task: "task-7" });
+		assert.ok(tail?.startsWith("[Showing the last 1 MiB]\nx"));
+		assert.ok(tail?.endsWith("end"));
 		fs.renameSync(file, file + ".old");
 		fs.linkSync(file + ".old", file);
 		assert.equal(readConversationLog(config, "one", ref), undefined);

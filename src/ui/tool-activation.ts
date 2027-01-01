@@ -30,10 +30,11 @@ export const THIN_CLIENT_FIXED_MODE =
 	"There is no /agy mode or /agy bridge in this thin client: Antigravity always works with its own tools, and Pi's MCP servers, skills and AGENTS.md are never passed to it.";
 
 export const ANTIGRAVITY_COMMAND_DESCRIPTION =
-	"Antigravity: status, diagnostics, agy execution mode, model refresh, network recovery, shell output, sessions, login";
+	"Antigravity: status, diagnostics, tasks, agy execution mode, model refresh, network recovery, shell output, sessions, login";
 
 const SUBCOMMANDS: AutocompleteItem[] = [
 	{ value: "status", label: "status", description: "Connection, current turn, background work and recovery" },
+	{ value: "tasks", label: "tasks", description: "Browse active and recent tasks and inspect local command logs" },
 	{ value: "diagnostics", label: "diagnostics", description: "Recent local ACP timings and failure categories (no message content)" },
 	{ value: "agent-mode", label: "agent-mode", description: "Switch agy's own execution mode (default | accept-edits | plan | auto)" },
 	{ value: "refresh", label: "refresh", description: "Reload the models and thinking levels of this account" },

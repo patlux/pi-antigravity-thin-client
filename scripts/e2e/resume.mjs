@@ -418,6 +418,20 @@ async function main() {
 	await type(target, "run a background task nu");
 	await waitFor(target, /Background deploy started\./);
 	await sleep(700);
+	await type(target, "/agy tasks");
+	await sleep(800);
+	// The first Enter may only accept the command autocomplete, as in case 5.
+	if (!/Antigravity tasks · Enter/.test(pane(target))) tmux("send-keys", "-t", target, "Enter");
+	await waitFor(target, /Running · task-1 .*make deploy/);
+	tmux("send-keys", "-t", target, "Enter");
+	await waitFor(target, /Home\/End · Esc to close/);
+	check("10 opens the running task log without sending a prompt", () => {
+		assert.match(pane(target), /Antigravity · task-1/);
+		assert.match(pane(target), /building\.\.\./);
+		assert.deepEqual(promptsSent(mark), typedPrompt("run a background task nu"));
+	});
+	tmux("send-keys", "-t", target, "Escape");
+	await sleep(500);
 	await type(target, "steer during bg xi");
 	await waitFor(target, /turn=2 steered: steer during bg xi/);
 	await sleep(400);

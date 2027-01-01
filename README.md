@@ -108,6 +108,8 @@ After 15 seconds, a live panel above the editor shows elapsed time, tool calls, 
 
 ### Background tasks
 
+`/agy tasks` lists running commands, scheduled timers and cron jobs, and the last 20 finished tasks in the active conversation. Select a command to inspect its local log with the same viewer and limits as `/agy output`. Esc closes the list without opening a file.
+
 Antigravity moves long commands and `schedule` timers into background tasks. A widget above the editor lists each running task with its run time, the last line of its log or the timer countdown. The footer shows `agy ⏳ <count>`.
 
 ![A background task: the widget above the editor shows the task's run time and the last line of its log](https://raw.githubusercontent.com/patlux/pi-antigravity-thin-client/main/assets/screenshots/background-task.png)

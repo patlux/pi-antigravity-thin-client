@@ -239,7 +239,7 @@ export function renderAutonomousEntry(
 	return card;
 }
 
-function taskLabel(task: BackgroundTask): string {
+export function taskLabel(task: BackgroundTask): string {
 	if (task.kind === "timer") {
 		return `Timer ${task.timerSeconds !== undefined ? formatDuration(task.timerSeconds) : "?"}`;
 	}
