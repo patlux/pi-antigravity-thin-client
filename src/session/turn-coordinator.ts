@@ -113,6 +113,11 @@ import {
 import { prepareCustomizationMount } from "./customization-mounter.ts";
 import { agyHasPendingWork } from "./idle-release.ts";
 import {
+	isSamePiSessionEnv,
+	type PiSessionEnv,
+	resolvePiSessionEnv,
+} from "./pi-session-env.ts";
+import {
 	buildDetachedToolResultBlocks,
 	buildFreshReplayPlan,
 	buildPromptBlocksPreloadPlan,
@@ -993,6 +998,27 @@ export class TurnCoordinator {
 		return this.processManager.releaseIdle((conn) => inUse.has(conn), options.idleMs, nowMs);
 	}
 
+	/**
+	 * Fork: stops pooled `agy acp` processes that are not backing any active ledger and
+	 * carry a different Pi session environment (e.g. after `/new`, `/resume`, `/fork`, or
+	 * `/agy sessions`), so old `PI_SESSION_ID` processes do not linger in the pool.
+	 */
+	async evictStaleSessionProcesses(activeSessionEnv: PiSessionEnv): Promise<number> {
+		if (this.auxUpdateListeners.size > 0) {
+			return 0;
+		}
+		const inUse = new Set<AcpClientConnection>();
+		for (const ledger of this.ledgers.values()) {
+			inUse.add(ledger.conn);
+		}
+		return this.processManager.evictMatching(
+			(conn) =>
+				conn.profile.piSessionEnv !== undefined &&
+				!inUse.has(conn) &&
+				!isSamePiSessionEnv(conn.profile.piSessionEnv, activeSessionEnv),
+		);
+	}
+
 	/** 供 `/agy sessions` 浏览导入后直接建立内存与分支锚点绑定 */
 	registerImportedSessionAnchor(params: {
 		agySessionId: string;
@@ -1636,12 +1662,18 @@ export class TurnCoordinator {
 
 		// 2c. 连续正常追问：先确认上一轮在途请求已完全收敛；若底层卡死则自动驱逐重建，否则直接复用会话与缓存
 		let skipAnchorRestoreForProjectionSync = false;
+		const expectedSessionEnv = resolvePiSessionEnv({
+			ctx: this.activeContext,
+			explicitSessionId: piSessionKey === DEFAULT_SESSION_KEY ? undefined : piSessionKey,
+			provider: model.provider,
+		});
 		const idleCandidate = this.ledgers.get(piSessionKey);
 		if (
 			idleCandidate &&
 			idleCandidate.conn.isAlive &&
 			idleCandidate.toolMode === this.currentConfig.toolMode &&
-			idleCandidate.mountDigest === mountInfo.mountDigest
+			idleCandidate.mountDigest === mountInfo.mountDigest &&
+			isSamePiSessionEnv(idleCandidate.conn.profile.piSessionEnv, expectedSessionEnv)
 		) {
 			const idleOk = await this.waitForInFlightPrompt(idleCandidate, 5_000, options?.signal);
 			if (!idleOk) {
@@ -1738,16 +1770,24 @@ export class TurnCoordinator {
 		// 3. 会话不存在、工具集/模式变更、归档投影瘦身或历史分支偏离：安全拆解旧会话并按三级状态机重建/恢复
 		const stillExisting = this.ledgers.get(piSessionKey);
 		if (stillExisting) {
+			const hadStaleSessionEnv = !isSamePiSessionEnv(
+				stillExisting.conn.profile.piSessionEnv,
+				expectedSessionEnv,
+			);
 			const settled = await this.waitForInFlightPrompt(stillExisting, 1_500, options?.signal);
 			if (!settled) {
 				await this.discardWedgedLedger(stillExisting);
 			} else {
 				await this.teardownLedger(stillExisting);
+				if (hadStaleSessionEnv) {
+					await this.evictStaleSessionProcesses(expectedSessionEnv);
+				}
 			}
 		}
 
 		const { ledger, initialPromptBlocks } = await this.bootstrapOrRestoreLedger({
 			piSessionKey,
+			provider: model.provider,
 			cwd,
 			isProjectTrusted,
 			visibleMessages,
@@ -2765,6 +2805,7 @@ export class TurnCoordinator {
 
 	private async bootstrapOrRestoreLedger(params: {
 		piSessionKey: string;
+		provider?: string;
 		cwd: string;
 		isProjectTrusted: boolean;
 		visibleMessages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[];
@@ -2778,9 +2819,15 @@ export class TurnCoordinator {
 		skipAnchorRestore?: boolean;
 		signal?: AbortSignal;
 	}): Promise<{ ledger: ManagedSessionLedger; initialPromptBlocks: AcpPromptBlock[] }> {
+		const piSessionEnv = resolvePiSessionEnv({
+			ctx: this.activeContext,
+			explicitSessionId:
+				params.piSessionKey === DEFAULT_SESSION_KEY ? undefined : params.piSessionKey,
+			provider: params.provider,
+		});
 		const conn = await this.processManager.acquire(
 			this.currentConfig,
-			{ mountedPluginPaths: params.mountedPluginPaths },
+			{ mountedPluginPaths: params.mountedPluginPaths, piSessionEnv },
 			params.signal,
 		);
 		const useHttpMcp = Boolean(

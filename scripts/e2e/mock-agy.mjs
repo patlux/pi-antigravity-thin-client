@@ -19,7 +19,14 @@ fs.mkdirSync(convDir, { recursive: true });
 const callsLog = path.join(geminiDir, "calls.log");
 
 const send = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
-const log = (entry) => fs.appendFileSync(callsLog, `${JSON.stringify({ pid: process.pid, ...entry })}\n`);
+const snapshotPiEnv = () => ({
+	sessionId: process.env.PI_SESSION_ID,
+	sessionFile: process.env.PI_SESSION_FILE,
+	provider: process.env.PI_PROVIDER,
+	model: process.env.PI_MODEL,
+	reasoning: process.env.PI_REASONING_LEVEL,
+});
+const log = (entry) => fs.appendFileSync(callsLog, `${JSON.stringify({ pid: process.pid, piEnv: snapshotPiEnv(), ...entry })}\n`);
 const dbPath = (id) => path.join(convDir, `${id}.db`);
 const historyPath = (id) => path.join(convDir, `${id}.history.json`);
 const readHistory = (id) => (fs.existsSync(historyPath(id)) ? JSON.parse(fs.readFileSync(historyPath(id), "utf8")) : { cwd: "", items: [] });

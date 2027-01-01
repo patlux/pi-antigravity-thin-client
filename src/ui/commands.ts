@@ -48,6 +48,7 @@ import {
 	type AgySessionAnchor,
 	captureSqliteCheckpoint,
 } from "../session/checkpoint-sync.ts";
+import { resolvePiSessionEnv } from "../session/pi-session-env.ts";
 import { computeTranscriptDigest } from "../session/reconcile.ts";
 import type { TurnCoordinator } from "../session/turn-coordinator.ts";
 import { createZeroUsage } from "../stream/event-mapper.ts";
@@ -346,7 +347,9 @@ async function handleLogoutSubcommand(
 	onLogout?: () => void,
 ): Promise<void> {
 	try {
-		const conn = await processManager.acquire(coordinator.config);
+		const conn = await processManager.acquire(coordinator.config, {
+			piSessionEnv: resolvePiSessionEnv({ ctx, provider: ANTIGRAVITY_PROVIDER_ID }),
+		});
 		try {
 			await conn.request("logout", {}, { timeoutMs: 10_000 });
 		} catch (error) {
@@ -411,7 +414,9 @@ async function handleSessionsImportSubcommand(
 	let conn: Awaited<ReturnType<AcpProcessManager["acquire"]>>;
 	let listRes: AcpSessionListResult;
 	try {
-		conn = await processManager.acquire(coordinator.config);
+		conn = await processManager.acquire(coordinator.config, {
+			piSessionEnv: resolvePiSessionEnv({ ctx, provider: ANTIGRAVITY_PROVIDER_ID }),
+		});
 		listRes = await conn.request<AcpSessionListResult>(
 			"session/list",
 			{ cwd: ctx.cwd },

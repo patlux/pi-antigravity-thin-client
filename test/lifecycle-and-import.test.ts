@@ -225,10 +225,19 @@ import { DatabaseSync } from "node:sqlite";
 
 const geminiDir = ${JSON.stringify(geminiDir)};
 const callsLog = ${JSON.stringify(callsLog)};
+const counterFile = path.join(${JSON.stringify(root)}, "next-session-num");
 const convDir = path.join(geminiDir, "antigravity-cli", "conversations");
 fs.mkdirSync(convDir, { recursive: true });
 
-let nextSessionNum = 1;
+function nextSessionId() {
+	let n = 1;
+	try {
+		const raw = Number(fs.readFileSync(counterFile, "utf8").trim());
+		if (Number.isInteger(raw) && raw >= 1) n = raw;
+	} catch {}
+	fs.writeFileSync(counterFile, String(n + 1));
+	return "agy-life-" + n;
+}
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 const log = (entry) => fs.appendFileSync(callsLog, JSON.stringify(entry) + "\\n");
 
@@ -279,7 +288,7 @@ rl.on("line", (line) => {
 		return;
 	}
 	if (msg.method === "session/new") {
-		const sessionId = "agy-life-" + nextSessionNum++;
+		const sessionId = nextSessionId();
 		ensureDb(sessionId);
 		reply({ sessionId, configOptions: CONFIG_OPTIONS, _meta: { antigravity: { tier: { id: "ultra", name: "Ultra" } } } });
 		return;

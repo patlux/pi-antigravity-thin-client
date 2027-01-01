@@ -200,9 +200,19 @@ import { DatabaseSync } from "node:sqlite";
 
 const mockRoot = ${JSON.stringify(dir)};
 const logPath = ${JSON.stringify(logPath)};
+const counterFile = path.join(mockRoot, "scenario-session-counter");
 const cfg = ${configJson};
 
 const sessions = new Map();
+function nextScenarioSessionId() {
+  let n = 1;
+  try {
+    const raw = Number(fs.readFileSync(counterFile, "utf8").trim());
+    if (Number.isInteger(raw) && raw >= 1) n = raw;
+  } catch {}
+  fs.writeFileSync(counterFile, String(n + 1));
+  return "scenario-sess-" + n;
+}
 let nextServerReqId = 5000;
 const serverPending = new Map();
 
@@ -319,7 +329,7 @@ rl.on("line", async (line) => {
   }
 
   if (msg.method === "session/new") {
-    const sessionId = "scenario-sess-" + (sessions.size + 1);
+    const sessionId = nextScenarioSessionId();
     sessions.set(sessionId, { inFlightPromptId: undefined, timers: [] });
     send({
       jsonrpc: "2.0",
@@ -1843,27 +1853,23 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 			// 7. Custom incremental checker hook (wired to BackgroundActivityController in production) is consulted.
 			const checkedIds: string[] = [];
 			const endedIds: string[] = [];
-			let checkerBusy = true;
+			// Count polls, not wall time: a new Pi session now cold-starts its own ACP process.
 			coord.setTurnBlockingWorkChecker((agySessionId) => {
 				checkedIds.push(agySessionId);
-				return checkerBusy;
+				return checkedIds.length < 3;
 			});
 			coord.setTurnEndedListener((agySessionId) => {
 				endedIds.push(agySessionId);
 			});
 			const uHook: UserMessage = { role: "user", content: "SILENT_STALL", timestamp: 8 };
-			const releaseTimer = setTimeout(() => {
-				checkerBusy = false;
-			}, 140);
 			const rHook = await coord
 				.streamSimple(TEST_MODEL, normalizeContext({ messages: [uHook], tools }), {
 					sessionId: "pi-wd-hook",
 				})
 				.result();
-			clearTimeout(releaseTimer);
 			assert.equal(rHook.stopReason, "error");
 			assert.match(rHook.errorMessage ?? "", /inactivity/i);
-			assert.ok(checkedIds.length >= 2, `expected incremental checker to be consulted repeatedly, got ${checkedIds.length}`);
+			assert.ok(checkedIds.length >= 3, `expected incremental checker to be consulted repeatedly, got ${checkedIds.length}`);
 			assert.ok(endedIds.includes(rHook.responseId ?? ""), "turnEndedListener must fire when active pump finishes");
 		} finally {
 			await coord.dispose();

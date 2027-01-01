@@ -36,6 +36,7 @@ import {
 	resolveModelCachePath,
 	resolvePiAgentDir,
 } from "./config.ts";
+import { isSamePiSessionEnv, resolvePiSessionEnv, type PiSessionEnv } from "./session/pi-session-env.ts";
 import type { IdleAgyReleaser } from "./session/idle-release.ts";
 import type { TurnCoordinator } from "./session/turn-coordinator.ts";
 import { createLazyAgyMirrorToolDefinitions } from "./tools/agy-mirror-defs.ts";
@@ -519,22 +520,18 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	});
 
 	// 5. Session lifecycle and status-bar sync hooks
-	let activePiSessionId: string | undefined;
+	let activeSession: PiSessionEnv | undefined;
 
 	pi.on("session_start", async (_event, ctx) => {
 		runtime?.recovery.cancel();
-		let nextPiSessionId: string | undefined;
-		try {
-			nextPiSessionId = ctx.sessionManager?.getSessionId?.();
-		} catch {
-			nextPiSessionId = undefined;
-		}
-		const previousPiSessionId =
-			activePiSessionId && activePiSessionId !== nextPiSessionId ? activePiSessionId : undefined;
-		activePiSessionId = nextPiSessionId;
+		const nextSession = resolvePiSessionEnv({ ctx });
+		const previousPiSessionId = isSamePiSessionEnv(activeSession, nextSession) ? undefined : activeSession?.sessionId;
+		activeSession = nextSession;
 
 		let invalidatePrevious: Promise<void> | undefined;
 		if (previousPiSessionId && runtime) {
+			backgroundRefreshController?.abort();
+			backgroundRefreshController = undefined;
 			runtime.background.stop();
 			invalidatePrevious = runtime.coordinator.invalidatePiSession(previousPiSessionId).catch(() => {});
 		}
@@ -564,6 +561,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 
 		if (invalidatePrevious) {
 			await invalidatePrevious;
+			await runtime?.coordinator.evictStaleSessionProcesses(nextSession);
 		}
 
 		// Only refresh a stale catalog in interactive UI sessions; headless runs should not spawn agy acp on startup unless an Antigravity turn actually runs.
@@ -710,7 +708,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async () => {
-		activePiSessionId = undefined;
+		activeSession = undefined;
 		backgroundRefreshController?.abort();
 		backgroundRefreshController = undefined;
 		const rt = runtime ?? (runtimePromise ? await runtimePromise.catch(() => undefined) : undefined);

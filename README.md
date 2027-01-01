@@ -60,6 +60,8 @@ Do not install it together with `pi-antigravity-bridge`. Both register the same 
 2. Select an `antigravity/…` model before the first message (`/model` or Ctrl+P, or `--model antigravity/…` in headless runs).
 3. Send your prompts (interactively, via `pi -p`, RPC, subagents, workflows, `/goal`, or extensions).
 
+Antigravity's shell commands inherit the current Pi session ID, its session file when available, and provider. Switching sessions starts a separate ACP process. The extension strips inherited parent session variables, including model and reasoning level, which can change during the lifetime of a process.
+
 ### Recover from a network outage
 
 If Antigravity records a DNS failure, an unreachable route or a connection timeout while dialing Google's generation endpoint, the interactive Pi terminal shows `agy · offline`. Pi checks the affected Google endpoint about every 30 seconds for up to 30 minutes. It only opens a verified TLS connection on port 443, without sending an API request, credentials or conversation data. Once the endpoint is reachable again, Pi notifies you. **It never resends your original prompt.**

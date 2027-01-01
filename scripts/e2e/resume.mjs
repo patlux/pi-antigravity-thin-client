@@ -130,6 +130,12 @@ function sessionFiles() {
 		.filter((file) => file.endsWith(".jsonl"))
 		.map((file) => path.join(dir, file));
 }
+function sessionIdFromFile(file) {
+	const firstLine = fs.readFileSync(file, "utf8").split("\n").find((line) => line.trim());
+	if (!firstLine) return undefined;
+	const header = JSON.parse(firstLine);
+	return typeof header.id === "string" ? header.id : undefined;
+}
 function show(label, target) {
 	const lines = pane(target).split("\n").filter((line) => line.trim());
 	console.log(`\n----- ${label} -----\n${lines.slice(-14).join("\n")}`);
@@ -168,6 +174,14 @@ async function main() {
 		assert.match(raw, /antigravity-acp-state/);
 		assert.match(raw, /"dbCheckpoint":\{"steps":/);
 	});
+	check("1 forwards PI_SESSION_ID, PI_SESSION_FILE, and PI_PROVIDER to agy acp", () => {
+		const firstPrompt = prompts(mark)[0];
+		assert.equal(firstPrompt?.piEnv?.sessionId, sessionIdFromFile(originalFile));
+		assert.equal(firstPrompt?.piEnv?.sessionFile, originalFile);
+		assert.equal(firstPrompt?.piEnv?.provider, "antigravity");
+		assert.equal(firstPrompt?.piEnv?.model, undefined);
+		assert.equal(firstPrompt?.piEnv?.reasoning, undefined);
+	});
 
 	// 2. Pi is closed; Antigravity goes on by itself: a background step ends, its
 	//    message wakes agy (SYSTEM_MESSAGE, 101) and agy answers (PLANNER_RESPONSE, 15).
@@ -201,6 +215,12 @@ async function main() {
 		assert.equal(prompts(mark)[0]?.sessionId, conversationId);
 	});
 	check("3 sends only the typed prompt", () => assert.deepEqual(promptsSent(mark), typedPrompt("second question beta")));
+	check("3 keeps PI_SESSION_ID and PI_SESSION_FILE on pi --continue", () => {
+		const resumedPrompt = prompts(mark)[0];
+		assert.equal(resumedPrompt?.piEnv?.sessionId, sessionIdFromFile(originalFile));
+		assert.equal(resumedPrompt?.piEnv?.sessionFile, originalFile);
+		assert.equal(resumedPrompt?.piEnv?.provider, "antigravity");
+	});
 	await quit(target);
 
 	// 4. Fork the Pi session, go on in the original, then try the fork.
@@ -228,6 +248,8 @@ async function main() {
 	await quit(target);
 
 	// 5. `/agy sessions`: import the conversation into a new Pi session and continue it.
+	const filesBeforeImport = new Set(sessionFiles());
+	const markBeforeList = calls().length;
 	target = await startPi([]);
 	await type(target, "/agy sessions");
 	await sleep(1000);
@@ -237,6 +259,7 @@ async function main() {
 	show("5: /agy sessions", target);
 	tmux("send-keys", "-t", target, "Enter");
 	await waitFor(target, /Imported session/);
+	const listCall = calls().slice(markBeforeList).find((call) => call.method === "session/list");
 	mark = calls().length;
 	await type(target, "imported question epsilon");
 	await waitFor(target, /heard: imported question epsilon|refusing/);
@@ -248,6 +271,20 @@ async function main() {
 	});
 	check("5 sends only the typed prompt", () => assert.deepEqual(promptsSent(mark), typedPrompt("imported question epsilon")));
 	await quit(target);
+	check("5 restarts agy acp with the imported Pi session's PI_SESSION_ID and PI_SESSION_FILE", () => {
+		const importedPrompt = prompts(mark)[0];
+		const newFiles = sessionFiles().filter((file) => !filesBeforeImport.has(file));
+		const importedFile = newFiles.find((file) =>
+			fs.readFileSync(file, "utf8").includes("imported question epsilon"),
+		);
+		assert.ok(listCall, "session/list ran before import");
+		assert.ok(importedFile, "import created a new Pi session file");
+		assert.notEqual(importedPrompt?.pid, listCall.pid, "imported Pi session spawns a fresh agy acp process");
+		assert.notEqual(importedPrompt?.piEnv?.sessionId, listCall.piEnv?.sessionId);
+		assert.equal(importedPrompt?.piEnv?.sessionId, sessionIdFromFile(importedFile));
+		assert.equal(importedPrompt?.piEnv?.sessionFile, importedFile);
+		assert.equal(importedPrompt?.piEnv?.provider, "antigravity");
+	});
 
 	// 6. Stop a turn after agy ran a tool (Esc), then send the next prompt.
 	target = await startPi([]);
@@ -328,6 +365,10 @@ async function main() {
 				PI_TELEMETRY: "0",
 				PI_AGY_BIN: path.join(env.bin, "agy"),
 				PI_AGY_GEMINI_DIR: env.gemini,
+				PI_SESSION_ID: "stale-parent-session-id",
+				PI_SESSION_FILE: "/stale/parent.jsonl",
+				PI_MODEL: "stale-parent-model",
+				PI_REASONING_LEVEL: "max",
 			},
 		},
 	);
@@ -338,6 +379,15 @@ async function main() {
 	});
 	check("8 pi -p sends only the prompt text", () =>
 		assert.deepEqual(promptsSent(mark), typedPrompt("headless question kappa")));
+	check("8 pi -p replaces inherited parent PI_* vars with its own PI_SESSION_ID", () => {
+		const headlessPrompt = prompts(mark)[0];
+		assert.ok(headlessPrompt?.piEnv?.sessionId, "pi -p sets PI_SESSION_ID");
+		assert.notEqual(headlessPrompt?.piEnv?.sessionId, "stale-parent-session-id");
+		assert.notEqual(headlessPrompt?.piEnv?.sessionFile, "/stale/parent.jsonl");
+		assert.equal(headlessPrompt?.piEnv?.provider, "antigravity");
+		assert.equal(headlessPrompt?.piEnv?.model, undefined);
+		assert.equal(headlessPrompt?.piEnv?.reasoning, undefined);
+	});
 
 	// 9. Native Pi steering (Enter during a running tool) sends a second session/prompt without session/cancel or toast.
 	target = await startPi([]);

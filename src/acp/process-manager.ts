@@ -7,6 +7,11 @@ import { fileURLToPath } from "node:url";
 import type { BridgeConfig } from "../config.ts";
 import { resolveEffectiveFlags } from "../config.ts";
 import {
+	applyPiSessionEnv,
+	type PiSessionEnv,
+	piSessionEnvKey,
+} from "../session/pi-session-env.ts";
+import {
 	buildAgySpawnSpec,
 	describeMissingAgyBinary,
 	type ResolvedBinary,
@@ -83,6 +88,8 @@ export interface AcpProcessProfile {
 	geminiDir: string;
 	/** 应用数据目录名 */
 	appDataDirName: string;
+	/** Fork: Pi session environment metadata forwarded into `agy acp` (src/session/pi-session-env.ts). */
+	piSessionEnv?: PiSessionEnv;
 }
 
 export interface AcpServerHandlers {
@@ -355,8 +362,12 @@ function pruneOldManagedAgentDirs(agentsRoot: string, activeName: string, maxHas
 	}
 }
 
-export function buildAgyChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function buildAgyChildEnv(
+	env: NodeJS.ProcessEnv,
+	piSessionEnv?: PiSessionEnv,
+): NodeJS.ProcessEnv {
 	const result: NodeJS.ProcessEnv = { ...env };
+	applyPiSessionEnv(result, piSessionEnv);
 	const existing = env.NO_PROXY || env.no_proxy || "";
 	const entries = existing
 		.split(",")
@@ -499,7 +510,7 @@ export class AcpClientConnection {
 		const spawnSpec = buildAgySpawnSpec(binary, args, env);
 
 		this.proc = spawn(spawnSpec.command, spawnSpec.args, {
-			env: buildAgyChildEnv(env),
+			env: buildAgyChildEnv(env, profile.piSessionEnv),
 			stdio: ["pipe", "pipe", "pipe"],
 			windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments,
 			detached: process.platform !== "win32",
@@ -954,6 +965,7 @@ function buildProfileKey(profile: AcpProcessProfile): string {
 		profile.sandbox,
 		profile.geminiDir,
 		profile.appDataDirName,
+		...piSessionEnvKey(profile.piSessionEnv),
 	]);
 }
 
@@ -985,6 +997,8 @@ export class AcpProcessManager {
 	private readonly pool = new Map<string, AcpClientConnection>();
 	private readonly initializing = new Map<string, Promise<AcpClientConnection>>();
 	private readonly initializingConns = new Set<AcpClientConnection>();
+	/** Fork: initializing connections evicted before `ensureInitialized` resolved. */
+	private readonly evictedInitializingConns = new Set<AcpClientConnection>();
 	/** Fork: when `acquire` last handed out each pooled process (src/session/idle-release.ts). */
 	private readonly lastAcquiredAtMs = new Map<AcpClientConnection, number>();
 	private sharedHandlers: AcpServerHandlers = {};
@@ -1058,7 +1072,10 @@ export class AcpProcessManager {
 				this.initializingConns.add(conn);
 				try {
 					await conn.ensureInitialized();
-					if (this.disposeEpoch !== epochAtStart) {
+					if (
+						this.disposeEpoch !== epochAtStart ||
+						this.evictedInitializingConns.has(conn)
+					) {
 						await conn.dispose();
 						throw new Error("Antigravity ACP process pool is closed");
 					}
@@ -1071,6 +1088,7 @@ export class AcpProcessManager {
 					throw error;
 				} finally {
 					this.initializingConns.delete(conn);
+					this.evictedInitializingConns.delete(conn);
 					if (this.initializing.get(key) === initTask) {
 						this.initializing.delete(key);
 					}
@@ -1092,6 +1110,29 @@ export class AcpProcessManager {
 		this.initializingConns.delete(target);
 		this.lastAcquiredAtMs.delete(target);
 		await target.dispose();
+	}
+
+	/**
+	 * Fork: evicts pooled (and aborts initializing) connections matching `predicate`.
+	 * Returns how many connections were evicted.
+	 */
+	async evictMatching(predicate: (conn: AcpClientConnection) => boolean): Promise<number> {
+		const matched = new Set<AcpClientConnection>();
+		for (const conn of this.pool.values()) {
+			if (predicate(conn)) {
+				matched.add(conn);
+			}
+		}
+		for (const conn of this.initializingConns) {
+			if (predicate(conn)) {
+				matched.add(conn);
+				this.evictedInitializingConns.add(conn);
+			}
+		}
+		for (const conn of matched) {
+			await this.evict(conn);
+		}
+		return matched.size;
 	}
 
 	/**
@@ -1125,6 +1166,7 @@ export class AcpProcessManager {
 		this.pool.clear();
 		this.initializing.clear();
 		this.initializingConns.clear();
+		this.evictedInitializingConns.clear();
 		this.lastAcquiredAtMs.clear();
 		await Promise.allSettled(Array.from(connections, (conn) => conn.dispose()));
 	}
