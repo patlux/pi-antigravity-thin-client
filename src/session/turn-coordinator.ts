@@ -824,7 +824,7 @@ export class TurnCoordinator {
 	}
 
 	private finishActivePump(ledger: ManagedSessionLedger): void {
-		this.progress.stop(ledger.piSessionKey);
+		this.progress.finish(ledger.piSessionKey);
 		this.clearSteerYieldTimer(ledger.activePump);
 		this.pendingSteerInputs.delete(ledger.piSessionKey);
 		const maxStep = snapshotTurnStepWatermark(this.currentConfig, ledger.agySessionId);

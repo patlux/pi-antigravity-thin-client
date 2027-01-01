@@ -3,6 +3,30 @@ import { it } from "node:test";
 import { TurnProgress } from "../src/ui/turn-progress.ts";
 import { interactiveContext } from "./human-input.ts";
 
+it("summarizes only the interrupted session once, after settlement, and drops superseded failures", () => {
+	const progress = new TurnProgress();
+	progress.start("pi", undefined, "model");
+	progress.update("pi", { sessionUpdate: "tool_call", title: "sensitive", kind: "execute", status: "completed", toolCallId: "one" });
+	progress.finish("pi");
+	progress.noteInterruption("pi", true);
+	assert.equal(progress.takeInterruption("other", false), undefined);
+	const summary = progress.takeInterruption("pi", false);
+	assert.equal(summary?.turn.completed, 1);
+	assert.equal(summary?.turn.lastAction, "shell");
+	assert.equal(summary?.checkpoint, true);
+	assert.equal(progress.takeInterruption("pi", true), undefined);
+
+	progress.start("pi", undefined, "model");
+	progress.finish("pi");
+	progress.noteInterruption("pi", false);
+	progress.start("pi", undefined, "model");
+	progress.finish("pi");
+	assert.equal(progress.takeInterruption("pi", false), undefined);
+	progress.start("pi", undefined, "model");
+	progress.finish("pi");
+	assert.equal(progress.takeInterruption("pi", true)?.checkpoint, false);
+});
+
 it("waits for a long TUI turn and removes its widget exactly once", (t) => {
 	t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 100 });
 	const changes: boolean[] = [];

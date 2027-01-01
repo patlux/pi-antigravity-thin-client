@@ -671,6 +671,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 			if (stopReason === "aborted" || stopReason === "error") {
 				const visible = extractVisibleMessages(event.context.llmMessages);
 				const anchor = await rt.coordinator.persistTurnAnchor(visible, ctx.sessionManager.getSessionId());
+				rt.coordinator.progress.noteInterruption(ctx.sessionManager.getSessionId(), Boolean(anchor?.dbCheckpoint));
 				rt.recovery.noteFailure(ctx, event, anchor);
 			}
 			updateAntigravityStatusBar(ctx, rt.coordinator.config, rt.coordinator.getTelemetrySnapshot());
@@ -682,7 +683,10 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_settled", (event, ctx) => {
-		runtime?.recovery.settled(ctx, event.aborted);
+		if (!runtime) return;
+		runtime.recovery.settled(ctx, event.aborted);
+		const summary = runtime.coordinator.progress.takeInterruption(ctx.sessionManager.getSessionId(), event.aborted);
+		if (summary) runtime.background.showInterruption(ctx, summary);
 	});
 
 	pi.on("agent_end", (_event, ctx) => {

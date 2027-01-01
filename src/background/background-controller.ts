@@ -3,6 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { AcpSessionUpdatePayload } from "../acp/protocol.ts";
 import { ANTIGRAVITY_PROVIDER_ID } from "../catalog/model-discovery.ts";
 import { type BridgeConfig, resolveAgyAppDataDir } from "../config.ts";
+import type { TurnCounts } from "../ui/turn-progress.ts";
 import type { EmptyResultContext } from "../tools/agy-mirror-tools.ts";
 import {
 	AUTONOMOUS_ENTRY_TYPE,
@@ -178,6 +179,27 @@ export class BackgroundActivityController {
 		});
 		this.watcher = watcher;
 		watcher.start();
+	}
+
+	showInterruption(ctx: ExtensionContext, summary: { turn: TurnCounts; checkpoint: boolean }): void {
+		if (!ctx.hasUI || ctx.mode !== "tui" || ctx.model?.provider !== ANTIGRAVITY_PROVIDER_ID) return;
+		const id = this.coordinator.getTelemetrySnapshot(ctx.sessionManager.getSessionId()).agySessionId;
+		const { turn, checkpoint } = summary;
+		const lines = [
+			"Antigravity · interrupted",
+			`Tools completed: ${turn.completed}/${turn.calls}`,
+			...(turn.files ? [`Files with completed diffs: ${turn.files}`] : []),
+			...(turn.lastAction ? ["Last activity: " + turn.lastAction] : []),
+		];
+		if (id && this.coordinator.isAgySessionAlive(id)) {
+			const active = this.currentActivity(ctx, id);
+			if (active) {
+				const count = active.tasks.filter((task) => !task.finished).length;
+				if (count) lines.push(`Background tasks: ${count} · /agy tasks`);
+			}
+		}
+		lines.push(checkpoint ? "Checkpoint recorded for this turn." : "No new checkpoint confirmed.");
+		ctx.ui.notify(lines.join("\n"), "warning");
 	}
 
 	currentActivity(ctx: ExtensionContext, id: string | undefined): ActivitySnapshot | undefined {

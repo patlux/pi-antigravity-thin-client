@@ -10,6 +10,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
 const geminiDir = process.env.PI_AGY_GEMINI_DIR;
@@ -158,7 +159,17 @@ rl.on("line", (line) => {
 				h.items.push({ role: "user", text });
 				writeHistory(p.sessionId, h);
 				update(p.sessionId, { sessionUpdate: "tool_call", toolCallId: "mock-tool-1", title: "echo mock tool", kind: "execute", status: "pending", rawInput: { CommandLine: "echo mock tool" } });
-				update(p.sessionId, { sessionUpdate: "tool_call_update", toolCallId: "mock-tool-1", status: "completed", rawOutput: "MOCK TOOL OUTPUT" });
+				const stepDir = path.join(geminiDir, "antigravity-cli", "brain", p.sessionId, ".system_generated", "steps", "1");
+				fs.mkdirSync(stepDir, { recursive: true });
+				const output = path.join(stepDir, "output.txt");
+				fs.writeFileSync(output, "MOCK FULL STEP LOG");
+				const rawOutput = "The tool's output was truncated due to being too long. You can find the full output in a file at " +
+					pathToFileURL(output).href + ".\n\nHere is a preview with the middle of the output truncated:\n" +
+					"Command exited with code 2.\n\nCommand output:\nMOCK TOOL OUTPUT";
+				update(p.sessionId, { sessionUpdate: "tool_call_update", toolCallId: "mock-tool-1", status: "completed", rawOutput });
+				update(p.sessionId, { sessionUpdate: "plan", entries: [
+					{ content: "Run mock tool", status: "completed" }, { content: "Verify mock tool", status: "in_progress" },
+				] });
 				runningPrompts.set(p.sessionId, msg.id);
 				return;
 			}

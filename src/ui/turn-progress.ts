@@ -61,12 +61,14 @@ export class TurnProgress {
 	private timer?: NodeJS.Timeout;
 	private hide?: () => void;
 	private current?: TurnCounts;
+	private ended?: { session: string; turn: TurnCounts; checkpoint?: boolean };
 	private plan: string[] = [];
 	private readonly tools = new Map<string, { label: string; finished: boolean; paths: Set<string> }>();
 	private readonly files = new Set<string>();
 
 	start(session: string, ctx: ExtensionContext | undefined, model: string): void {
 		this.stop();
+		this.ended = undefined;
 		this.owner = session;
 		const now = Date.now();
 		this.current = { started: now, lastAt: now, calls: 0, completed: 0, files: 0 };
@@ -149,6 +151,25 @@ export class TurnProgress {
 		}
 		call.finished = update.status === "completed" || update.status === "failed";
 		if (call.finished) call.paths.clear();
+	}
+
+	/** Keep only content-free counts until Pi settles, not at every intermediate tool boundary. */
+	finish(session: string): void {
+		const turn = this.snapshot(session);
+		if (turn) this.ended = { session, turn };
+		this.stop(session);
+	}
+
+	noteInterruption(session: string, checkpoint: boolean): void {
+		if (this.ended?.session === session) this.ended.checkpoint = checkpoint;
+	}
+
+	takeInterruption(session: string, aborted: boolean): { turn: TurnCounts; checkpoint: boolean } | undefined {
+		const ended = this.ended;
+		if (!ended || ended.session !== session) return;
+		this.ended = undefined;
+		if (!aborted && ended.checkpoint === undefined) return;
+		return { turn: ended.turn, checkpoint: ended.checkpoint === true };
 	}
 
 	stop(session?: string): void {

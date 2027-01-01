@@ -999,6 +999,10 @@ describe("extension lifecycle hooks (src/index.ts)", () => {
 			const failed = await prompt("mock outage", instruction);
 			assert.equal(failed.stopReason, "error", failed.errorMessage);
 			assert.match(failed.errorMessage ?? "", /not resent/i);
+			const summaries = ui.notes.filter((note) => note.message.includes("Antigravity · interrupted"));
+			assert.equal(summaries.length, 1);
+			assert.match(summaries[0].message, /Checkpoint recorded for this turn/);
+			assert.doesNotMatch(summaries[0].message, /mock outage|pending items|googleapis/);
 			assert.deepEqual(sent, []);
 			const host = "daily-cloudcode-pa.googleapis.com";
 			assert.deepEqual(destinations, [{ host, servername: host, port: 443, rejectUnauthorized: true }]);

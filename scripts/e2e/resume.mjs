@@ -291,6 +291,17 @@ async function main() {
 	mark = calls().length;
 	await type(target, "run a tool and keep working zeta");
 	await waitFor(target, /MOCK TOOL OUTPUT/);
+	await waitFor(target, /exit 2/);
+	await waitFor(target, /Output truncated by agy · \/agy output 1/);
+	assert.doesNotMatch(pane(target), /MOCK FULL STEP LOG/);
+	await type(target, "/agy output 1");
+	await waitFor(target, /MOCK FULL STEP LOG/);
+	tmux("send-keys", "-t", target, "Escape");
+	await waitFor(target, /Plan · 1\/2 done · ◉ Verify mock tool/, 25_000);
+	check("6 local viewer and long-turn progress send no prompts", () => {
+		assert.deepEqual(promptsSent(mark), typedPrompt("run a tool and keep working zeta"));
+		assert.ok(sessionFiles().every((file) => !fs.readFileSync(file, "utf8").includes("MOCK FULL STEP LOG")));
+	});
 	await sleep(800);
 	tmux("send-keys", "-t", target, "Escape");
 	const stoppedConversation = prompts(mark)[0]?.sessionId;
@@ -299,6 +310,10 @@ async function main() {
 	while (Date.now() < deadline && !calls().slice(mark).some((call) => call.method === "session/cancel")) await sleep(200);
 	await sleep(1000);
 	show("6: the stopped turn", target);
+	check("6 shows the interruption summary with completed tools", () => {
+		assert.match(pane(target), /Antigravity · interrupted/);
+		assert.match(pane(target), /Tools completed: 1\/1/);
+	});
 	const afterStop = calls().length;
 	await type(target, "after stop eta");
 	await waitFor(target, /heard: after stop eta|refusing/);
@@ -321,6 +336,9 @@ async function main() {
 	await waitFor(target, /Request contains an invalid argument/);
 	await sleep(600);
 	show("7: the failed turn", target);
+	check("7 shows the interruption checkpoint after the error", () => {
+		assert.match(pane(target), /Checkpoint recorded for this turn/);
+	});
 	const failedConversation = prompts(mark)[0]?.sessionId;
 	assert.ok(failedConversation, "the failing prompt reached the mock");
 	await quit(target);

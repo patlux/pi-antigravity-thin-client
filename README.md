@@ -106,6 +106,8 @@ Shell cards highlight exit codes separately from ACP completion. Long results sh
 
 After 15 seconds, a live panel above the editor shows elapsed time, tool calls, files with completed diffs, and the last activity. When Antigravity supplies a plan, it also shows the completed step count and active step. This panel disappears at the end of the turn and makes no model requests.
 
+When a run stops because of an error or cancellation, Pi shows a local summary after the run settles. It counts only explicitly completed tools and their distinct diff paths. The summary distinguishes a checkpoint recorded for this turn from an unconfirmed one. Check what already ran before sending a new message.
+
 ### Background tasks
 
 `/agy tasks` lists running commands, scheduled timers and cron jobs, and the last 20 finished tasks in the active conversation. Select a command to inspect its local log with the same viewer and limits as `/agy output`. Esc closes the list without opening a file.
